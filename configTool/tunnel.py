@@ -115,9 +115,9 @@ def build_forward_url(tunnel: str, user: str = "", password: str = "") -> str:
     if explicit_port is None:
         cred = ""
         if parts.username:
-            cred = urllib.parse.quote(parts.username, safe="")
+            cred = urllib.parse.quote(urllib.parse.unquote(parts.username), safe="")
             if parts.password:
-                cred += ":" + urllib.parse.quote(parts.password, safe="")
+                cred += ":" + urllib.parse.quote(urllib.parse.unquote(parts.password), safe="")
             cred += "@"
         host = parts.hostname or ""
         host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
@@ -141,7 +141,7 @@ def mask_credentials(url: str) -> str:
         return "***"
     if not parts.password:
         return url
-    user = urllib.parse.quote(parts.username or "")
+    user = urllib.parse.quote(urllib.parse.unquote(parts.username or ""))
     host = parts.hostname or ""
     if not host:
         return "***"

@@ -525,5 +525,51 @@ class DeployArtifactTests(unittest.TestCase):
         self.assertIn("NOTIFY_SILENCE_HOURS=30", self._read(".env.example"))
 
 
+class DiskStateTests(unittest.TestCase):
+    """磁盘可用空间检查（core/doctor.py::disk_state & diagnose(disk=...))。"""
+
+    def test_disk_state_reports_metrics_and_handles_oserror(self):
+        fake_usage = mock.Mock(total=100 * 1024**3, used=40 * 1024**3, free=60 * 1024**3)
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = os.path.join(tmp, "missing_sub", "runs.jsonl")
+            with mock.patch("core.doctor.shutil.disk_usage", return_value=fake_usage):
+                info = doctor.disk_state(ledger)
+            self.assertTrue(info["available"])
+            self.assertAlmostEqual(info["free_mb"], 60 * 1024, delta=1)
+            self.assertAlmostEqual(info["used_percent"], 40.0, delta=0.5)
+            with mock.patch("core.doctor.shutil.disk_usage", side_effect=OSError("io fail")):
+                bad = doctor.disk_state(ledger)
+            self.assertFalse(bad["available"])
+            self.assertIn("io fail", bad["error"])
+
+    def test_diagnose_classifies_ok_low_and_critical_disk(self):
+        base = dict(
+            now_dt=NOW,
+            rows=[{"finished_at": (NOW - timedelta(hours=1)).isoformat(timespec="seconds"), "accounts": []}],
+            users=[],
+            timer=ACTIVE_TIMER,
+        )
+        ok_rep = doctor.diagnose(
+            **base,
+            disk={"available": True, "free_mb": 10240.0, "total_gb": 50.0, "used_percent": 50.0},
+        )
+        self.assertTrue(ok_rep["ok"])
+        self.assertEqual(ok_rep["problems"], [])
+
+        low_rep = doctor.diagnose(
+            **base,
+            disk={"available": True, "free_mb": 1024.0, "total_gb": 50.0, "used_percent": 98.0},
+        )
+        self.assertEqual(low_rep["level"], "warning")
+        self.assertIn("disk_low", low_rep["problems"])
+
+        crit_rep = doctor.diagnose(
+            **base,
+            disk={"available": True, "free_mb": 200.0, "total_gb": 50.0, "used_percent": 99.6},
+        )
+        self.assertEqual(crit_rep["level"], "error")
+        self.assertIn("disk_critical", crit_rep["problems"])
+
+
 if __name__ == "__main__":
     unittest.main()

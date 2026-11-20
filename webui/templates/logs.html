@@ -42,8 +42,19 @@
         <span>自动刷新</span>
       </label>
       <input type="search" id="logs-filter" placeholder="只看包含…的行（关键词 / 账号 / 会话）">
+      <div class="logs-level-filters" role="group" aria-label="日志级别过滤">
+        <button type="button" class="button button-quiet logs-level-btn active" data-logs-level="all">全部</button>
+        <button type="button" class="button button-quiet logs-level-btn" data-logs-level="warn">警告+</button>
+        <button type="button" class="button button-quiet logs-level-btn" data-logs-level="error">仅错误</button>
+      </div>
       <button type="button" class="button button-quiet" id="logs-refresh-btn">
         <i data-lucide="refresh-cw"></i><span>刷新</span>
+      </button>
+      <button type="button" class="button button-quiet" id="logs-bottom-btn">
+        <i data-lucide="arrow-down-to-line"></i><span>滚到底部</span>
+      </button>
+      <button type="button" class="button button-quiet" id="logs-copy-btn">
+        <i data-lucide="copy"></i><span>复制</span>
       </button>
       <a class="button button-quiet" id="logs-download-btn" href="/ops/logs/download">
         <i data-lucide="download"></i><span>下载日志</span>
@@ -94,8 +105,12 @@
     const refreshBtn = document.getElementById("logs-refresh-btn");
     const filterEl = document.getElementById("logs-filter");
     const linesEl = document.getElementById("logs-lines");
+    const bottomBtn = document.getElementById("logs-bottom-btn");
+    const copyBtn = document.getElementById("logs-copy-btn");
+    const levelBtns = [...document.querySelectorAll("[data-logs-level]")];
     let timer = null;
-    let rawText = "";
+    let activeLevel = "all";
+    let rawText = (codeEl && codeEl.textContent) || "";
 
     const fmtTime = () => {
       const d = new Date();
@@ -103,14 +118,26 @@
       return `最近更新：${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
     };
 
+    const matchesLevel = (line) => {
+      if (activeLevel === "error") {
+        return /(ERROR|CRITICAL|Traceback|⛔|❌)/i.test(line);
+      }
+      if (activeLevel === "warn") {
+        return /(WARNING|ERROR|CRITICAL|Traceback|⛔|❌|⚠️)/i.test(line);
+      }
+      return true;
+    };
+
     const applyFilter = () => {
       const query = String((filterEl && filterEl.value) || "").trim().toLowerCase();
       const lines = rawText ? rawText.split(/\r?\n/) : [];
-      const shown = query ? lines.filter((line) => line.toLowerCase().includes(query)) : lines;
-      if (codeEl) codeEl.textContent = shown.join("\n");
+      const filtered = activeLevel === "all" && !query
+        ? lines
+        : lines.filter((line) => matchesLevel(line) && (!query || line.toLowerCase().includes(query)));
+      if (codeEl) codeEl.textContent = filtered.join("\n");
       if (lineEl) {
-        lineEl.textContent = query
-          ? `显示 ${shown.length} / 共 ${lines.length} 行`
+        lineEl.textContent = (query || activeLevel !== "all")
+          ? `显示 ${filtered.length} / 共 ${lines.length} 行`
           : `${lines.length} 行`;
       }
     };
@@ -170,6 +197,38 @@
     if (refreshBtn) refreshBtn.addEventListener("click", refresh);
     if (linesEl) linesEl.addEventListener("change", refresh);
     if (filterEl) filterEl.addEventListener("input", applyFilter);
+    levelBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        activeLevel = btn.dataset.logsLevel || "all";
+        levelBtns.forEach((other) => other.classList.toggle("active", other === btn));
+        applyFilter();
+      });
+    });
+    if (bottomBtn) {
+      bottomBtn.addEventListener("click", () => {
+        if (codeEl) codeEl.scrollTop = codeEl.scrollHeight;
+      });
+    }
+    if (copyBtn) {
+      copyBtn.addEventListener("click", async () => {
+        const label = copyBtn.querySelector("span");
+        const restore = label ? label.textContent : "复制";
+        const content = (codeEl && codeEl.textContent) || "";
+        let ok = false;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(content);
+            ok = true;
+          }
+        } catch (_err) {
+          ok = false;
+        }
+        if (label) {
+          label.textContent = ok ? "已复制" : "复制失败";
+          setTimeout(() => { label.textContent = restore; }, 1600);
+        }
+      });
+    }
     if (statusEl) statusEl.textContent = fmtTime();
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && toggle && toggle.checked) refresh();

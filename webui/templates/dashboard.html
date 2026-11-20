@@ -78,6 +78,18 @@
       <button type="button" class="status-banner-dismiss" data-banner-dismiss="" hidden>知道了</button>
     </div>
   </template>
+  <div class="cooldown-clear-bar" data-cooldown-clear-wrap{% if not view.cooldown.active %} hidden{% endif %}>
+    <span class="muted compact">确认抖音未再提示频繁操作后，可提前解除冷却：</span>
+    <form method="post" action="/ops/cooldown/clear">
+      <button class="button button-soft"
+              type="submit"
+              data-confirm-title="解除风控冷却"
+              data-confirm="确定要提前解除风控冷却吗？请确认账号未再触发抖音风控提示后再继续运行。"
+              data-confirm-accept="确认解除">
+        <i data-lucide="shield-off"></i><span>解除风控冷却</span>
+      </button>
+    </form>
+  </div>
 
     {% if not view.schedule.nextTriggerText %}
     <div class="danger-box" data-schedule-warning>
@@ -517,7 +529,7 @@
       </div>
 
       <div class="message-editor" data-message-editor data-message-account="{{ account.unique_id }}">
-        <form method="post" action="/ops/account/message" data-message-form>
+        <form method="post" action="/ops/account/message" data-message-form data-global-template="{{ view.message_template }}">
           <input type="hidden" name="unique_id" value="{{ account.unique_id }}">
           <div class="message-editor-head">
             <div class="message-editor-lead">
@@ -545,18 +557,18 @@
           <div class="message-preview" data-message-preview-block>
             <div class="message-preview-head">
               <strong>预览</strong>
-              <small class="muted">{{ account.message_preview_source }} · {{ account.message_preview.summary }}</small>
+              <small class="muted" data-message-preview-summary>{{ account.message_preview_source }} · {{ account.message_preview.summary }}</small>
             </div>
-            {% if account.message_preview.lines %}
-            <ol class="message-preview-lines">
+            <ol class="message-preview-lines" data-message-preview-lines{% if not account.message_preview.lines %} hidden{% endif %}>
               {% for line in account.message_preview.lines %}
               <li class="message-preview-line{% if line.sample %} is-sample{% endif %}"{% if line.sample %} title="示例一言，实际每个好友各取一条"{% endif %}>{{ line.text }}</li>
               {% endfor %}
             </ol>
-            {% endif %}
-            {% for warn in account.message_preview.warnings %}
-            <p class="message-warn message-warn-{{ warn.level }}" data-preview-warn="{{ warn.code }}">{{ warn.text }}</p>
-            {% endfor %}
+            <div class="message-preview-warns" data-message-preview-warns>
+              {% for warn in account.message_preview.warnings %}
+              <p class="message-warn message-warn-{{ warn.level }}" data-preview-warn="{{ warn.code }}">{{ warn.text }}</p>
+              {% endfor %}
+            </div>
           </div>
         </form>
       </div>
@@ -863,6 +875,35 @@
     </form>
   </section>
 
+  {# ---- 系统体检：按需检查账本、定时器、面板服务、账号连续失败与磁盘可用空间 --- #}
+  <section class="dashboard-section section-flush" id="doctor-panel">
+    <details class="collapsible-section section-collapse" data-doctor-panel>
+      <summary>
+        <span class="summary-copy">
+          <i data-lucide="stethoscope"></i>
+          <span>
+            <strong>系统体检</strong>
+            <small>按需检查账本鲜度、定时器、面板服务、账号连续失败与磁盘可用空间。</small>
+          </span>
+        </span>
+        <span class="collapse-tail">
+          <span class="muted compact" data-doctor-tail>展开时体检</span>
+          <i class="summary-chevron" data-lucide="chevron-down"></i>
+        </span>
+      </summary>
+      <div class="collapsible-body">
+        <p class="muted compact" data-doctor-status>展开后自动体检一次。</p>
+        <div class="notice-inline" data-doctor-headline hidden></div>
+        <ul class="doctor-lines" data-doctor-lines hidden></ul>
+        <div class="form-actions">
+          <button class="button button-soft" type="button" data-doctor-refresh>
+            <i data-lucide="refresh-cw"></i><span>重新体检</span>
+          </button>
+        </div>
+      </div>
+    </details>
+  </section>
+
   {# ---- 磁盘与资料目录：只盘点、手动清理，默认只预演（core/maintenance.py） ------- #}
   <section class="dashboard-section section-flush" id="maintenance-panel">
     <details class="collapsible-section section-collapse" data-maintenance-panel>
@@ -1017,6 +1058,24 @@
                       {%- elif row.missing %} · <span data-config-missing>.env 里没有这一项，工具用的是默认值 {{ row.default }}</span>
                       {%- endif %}
                     </div>
+                    {% if row.key == 'MESSAGE_TEMPLATE' %}
+                    <div class="message-preview message-preview-inline" data-global-message-preview>
+                      <div class="message-preview-head">
+                        <strong>实时预览</strong>
+                        <small class="muted" data-message-preview-summary>{{ view.message_template_preview.summary }}</small>
+                      </div>
+                      <ol class="message-preview-lines" data-message-preview-lines{% if not view.message_template_preview.lines %} hidden{% endif %}>
+                        {% for line in view.message_template_preview.lines %}
+                        <li class="message-preview-line{% if line.sample %} is-sample{% endif %}"{% if line.sample %} title="示例一言，实际每个好友各取一条"{% endif %}>{{ line.text }}</li>
+                        {% endfor %}
+                      </ol>
+                      <div class="message-preview-warns" data-message-preview-warns>
+                        {% for warn in view.message_template_preview.warnings %}
+                        <p class="message-warn message-warn-{{ warn.level }}" data-preview-warn="{{ warn.code }}">{{ warn.text }}</p>
+                        {% endfor %}
+                      </div>
+                    </div>
+                    {% endif %}
                     </div>
                   </td>
                 </tr>
@@ -1068,20 +1127,22 @@
           <summary>
             <span class="summary-copy">
               <i data-lucide="message-square-text"></i>
-              <span><strong>消息模板预览</strong><small>好友会收到的样子：{{ view.message_template_preview.summary }}</small></span>
+              <span><strong>消息模板预览</strong><small data-global-template-summary>好友会收到的样子：{{ view.message_template_preview.summary }}</small></span>
             </span>
             <i class="summary-chevron" data-lucide="chevron-down"></i>
           </summary>
           <div class="collapsible-body">
             <div class="message-preview" data-message-template-preview>
-              <ol class="message-preview-lines">
+              <ol class="message-preview-lines" data-message-preview-lines{% if not view.message_template_preview.lines %} hidden{% endif %}>
                 {% for line in view.message_template_preview.lines %}
                 <li class="message-preview-line{% if line.sample %} is-sample{% endif %}"{% if line.sample %} title="示例一言，实际每个好友各取一条"{% endif %}>{{ line.text }}</li>
                 {% endfor %}
               </ol>
-              {% for warn in view.message_template_preview.warnings %}
-              <p class="message-warn message-warn-{{ warn.level }}" data-preview-warn="{{ warn.code }}">{{ warn.text }}</p>
-              {% endfor %}
+              <div class="message-preview-warns" data-message-preview-warns>
+                {% for warn in view.message_template_preview.warnings %}
+                <p class="message-warn message-warn-{{ warn.level }}" data-preview-warn="{{ warn.code }}">{{ warn.text }}</p>
+                {% endfor %}
+              </div>
             </div>
             <small class="muted">.env 里的原文（<code>\n</code> 是换行）：<code data-message-raw>{{ view.message_template }}</code></small>
           </div>

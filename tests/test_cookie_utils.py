@@ -336,5 +336,12 @@ class PurityTests(unittest.TestCase):
         self.assertEqual(done.stdout.strip(), "", f"不该 import：{done.stdout.strip()}")
 
 
+class UniqueIdTraversalTests(unittest.TestCase):
+    def test_env_key_for_rejects_traversal_and_punctuation_ids(self) -> None:
+        for bad in (".", "..", "../etc", "a/b", "a\\b", "___", "---", ""):
+            with self.assertRaises(ValueError):
+                cu.env_key_for(bad)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -167,6 +167,10 @@ class BrowserStateTests(unittest.TestCase):
         self.assertEqual(path.parent.name, "browser-state")
         self.assertEqual(path.parent.parent.name, "logs")
 
+    def test_路径穿越与纯符号抖音号被拒绝(self):
+        for bad in (".", "..", "../secret", "a/b", "a\\b", "___", "...", ""):
+            self.assertIsNone(browser_state.state_path(bad), bad)
+
 
 if __name__ == "__main__":
     unittest.main()

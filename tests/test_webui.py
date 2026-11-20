@@ -5788,5 +5788,231 @@ class ProxyUiContractTests(unittest.TestCase):
         self.assertIn('task["proxy"] = proxy', models)
 
 
+class SecurityAndOptimizationWebUITests(WebUITestCase):
+    """安全加固与面板新功能（体检 / 一键解冷 / 实时预览 / 日志筛选）回归测试。"""
+
+    def _enable_auth(self) -> None:
+        os.environ["WEBUI_PASSWORD"] = PASSWORD
+
+    def test_overview_json_masks_account_proxy_password(self) -> None:
+        self._enable_auth()
+        os.environ["TASKS"] = json.dumps(
+            [
+                {
+                    "unique_id": UID,
+                    "username": ACCOUNT_NAME,
+                    "targets": [FRIEND_MAIN],
+                    "proxy": "http://user1:supersecretpw@10.0.0.8:1080",
+                }
+            ],
+            ensure_ascii=False,
+        )
+        client = self.make_client()
+        self.login(client)
+        resp = client.get("/api/overview")
+        self.assertEqual(resp.status_code, 200)
+        body_text = resp.text
+        self.assertNotIn("supersecretpw", body_text)
+        accounts = resp.json()["accounts"]
+        self.assertEqual(accounts[0]["proxy"], "http://user1:***@10.0.0.8:1080")
+
+    def test_security_headers_csp_nonce_and_cache_control(self) -> None:
+        self._enable_auth()
+        client = self.make_client()
+        login_page = client.get("/login")
+        self.assertEqual(login_page.status_code, 200)
+        self.assertEqual(login_page.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(login_page.headers.get("X-Frame-Options"), "DENY")
+        self.assertEqual(login_page.headers.get("Referrer-Policy"), "same-origin")
+        self.assertIn("camera=()", login_page.headers.get("Permissions-Policy", ""))
+        self.assertEqual(login_page.headers.get("Cache-Control"), "no-store")
+        csp = login_page.headers.get("Content-Security-Policy", "")
+        m = re.search(r"'nonce-([^']+)'", csp)
+        self.assertIsNotNone(m, csp)
+        self.assertIn(f'nonce="{m.group(1)}"', login_page.text)
+
+        self.login(client)
+        overview = client.get("/api/overview")
+        self.assertEqual(overview.headers.get("Cache-Control"), "no-store")
+
+        static_resp = client.get("/static/app.js")
+        self.assertEqual(static_resp.status_code, 200)
+        self.assertNotEqual(static_resp.headers.get("Cache-Control"), "no-store")
+
+    def test_safe_next_and_require_login_url_encoding(self) -> None:
+        self._enable_auth()
+        self.assertEqual(webui_app._safe_next("/ops/logs?lines=50"), "/ops/logs?lines=50")
+        for bad in ("/ops/logs\r\nSet-Cookie:a=1", "/ops/logs\\evil", "https://evil.com", "//evil.com"):
+            self.assertEqual(webui_app._safe_next(bad), "/", bad)
+
+        client = self.make_client()
+        resp = client.get("/ops/runs?from=test&x=1", follow_redirects=False)
+        self.assertEqual(resp.status_code, 303)
+        self.assertIn("next=/ops/runs%3Ffrom%3Dtest%26x%3D1", resp.headers["location"])
+
+    def test_csrf_checks_malformed_and_case_and_dynamic_trusted_hosts(self) -> None:
+        self._enable_auth()
+        client = self.make_client()
+        self.login(client)
+        bad_origin = client.post(
+            "/ops/cooldown/clear",
+            headers={"Origin": "http://[bad", "Accept": "application/json"},
+        )
+        self.assertEqual(bad_origin.status_code, 403)
+
+        # 大写 scheme/host 应被同源比较正确接受
+        ok_case = client.post(
+            "/ops/cooldown/clear",
+            headers={"Origin": "HTTP://TESTSERVER", "Accept": "application/json"},
+        )
+        self.assertEqual(ok_case.status_code, 200)
+
+        with mock.patch.dict(os.environ, {"WEBUI_TRUSTED_HOSTS": "panel.example.com"}):
+            self.assertTrue(webui_app._host_trusted("panel.example.com"))
+
+    def test_config_save_masks_secrets_and_blocks_ssrf_and_bad_proxy(self) -> None:
+        self._enable_auth()
+        (self.tmp / ".env").write_text("", encoding="utf-8")
+        client = self.make_client()
+        self.login(client)
+
+        bad_proxy = client.post(
+            "/ops/config/save",
+            data={"cfg_PROXY_ADDRESS": "ftp://127.0.0.1:1080"},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(bad_proxy.status_code, 400)
+
+        bad_hook = client.post(
+            "/ops/config/save",
+            data={"cfg_NOTIFY_WEBHOOK_URL": "http://169.254.169.254/latest/meta-data/"},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(bad_hook.status_code, 400)
+
+        good_json = client.post(
+            "/ops/config/save",
+            data={
+                "cfg_PROXY_ADDRESS": "http://alice:topsecretpw@127.0.0.1:8080",
+                "cfg_NOTIFY_WEBHOOK_URL": "https://oapi.dingtalk.com/robot/send?access_token=TOK999",
+            },
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(good_json.status_code, 200)
+        self.assertNotIn("topsecretpw", good_json.text)
+        self.assertNotIn("TOK999", good_json.text)
+
+        good_html = client.post(
+            "/ops/config/save",
+            data={"cfg_PROXY_ADDRESS": "http://bob:anothersecret@127.0.0.1:8081"},
+            headers={"Accept": "text/html"},
+            follow_redirects=False,
+        )
+        self.assertEqual(good_html.status_code, 303)
+        self.assertNotIn("anothersecret", unquote(good_html.headers["location"]))
+
+    def test_password_save_rate_limits_wrong_current_password(self) -> None:
+        self._enable_auth()
+        (self.tmp / ".env").write_text(f"WEBUI_PASSWORD={PASSWORD}\n", encoding="utf-8")
+        client = self.make_client()
+        self.login(client)
+        last_resp = None
+        for _ in range(12):
+            last_resp = client.post(
+                "/ops/password",
+                data={"current": "wrong", "new": "NewPass-1234", "confirm": "NewPass-1234"},
+                headers={"Accept": "application/json"},
+            )
+            if last_resp.status_code == 429:
+                break
+        self.assertIsNotNone(last_resp)
+        self.assertEqual(last_resp.status_code, 429)
+        self.assertIn("Retry-After", last_resp.headers)
+
+    def test_proxy_check_requires_uid_and_returns_at_text(self) -> None:
+        self._enable_auth()
+        client = self.make_client()
+        self.login(client)
+        missing = client.post(
+            "/ops/account/proxy-check",
+            data={"unique_id": "   "},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(missing.status_code, 400)
+
+        with mock.patch.object(
+            webui_app.proxy_mod,
+            "check",
+            return_value={"ok": True, "ip": "203.0.113.5", "via": "ipify", "error": ""},
+        ):
+            ok = client.post(
+                "/ops/account/proxy-check",
+                data={"unique_id": UID},
+                headers={"Accept": "application/json"},
+            )
+        self.assertEqual(ok.status_code, 200)
+        payload = ok.json()
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["at_text"])
+        self.assertIn(payload["at_text"], payload["text"])
+
+    def test_api_ops_doctor_requires_auth_and_returns_disk_report(self) -> None:
+        self._enable_auth()
+        client = self.make_client()
+        unauth = client.get("/api/ops/doctor")
+        self.assertEqual(unauth.status_code, 401)
+
+        self.login(client)
+        resp = client.get("/api/ops/doctor")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertTrue(data["ok"])
+        self.assertIn("disk", data["report"])
+        self.assertIn("lines", data["report"])
+
+    def test_cooldown_clear_auth_csrf_and_removes_rate_limit_file(self) -> None:
+        self._enable_auth()
+        client = self.make_client()
+        self.assertEqual(
+            client.post("/ops/cooldown/clear", headers={"Accept": "application/json"}).status_code,
+            401,
+        )
+        self.login(client)
+        self.rate_file.write_text(
+            json.dumps({"cooldown_until": "2099-01-01T00:00:00+08:00", "keyword": "频繁"}),
+            encoding="utf-8",
+        )
+        first = client.post("/ops/cooldown/clear", headers={"Accept": "application/json"})
+        self.assertEqual(first.status_code, 200)
+        self.assertTrue(first.json()["cleared"])
+        self.assertFalse(self.rate_file.exists())
+
+        second = client.post("/ops/cooldown/clear", headers={"Accept": "application/json"})
+        self.assertEqual(second.status_code, 200)
+        self.assertFalse(second.json()["cleared"])
+
+    def test_dashboard_and_logs_render_optimization_hooks(self) -> None:
+        self._enable_auth()
+        self.write_ledger([{"run_id": "r1", "finished_at": "2026-10-24T12:00:00+08:00", "accounts": [self.sample_account()]}])
+        client = self.make_client()
+        self.login(client)
+        home = client.get("/")
+        self.assertEqual(home.status_code, 200)
+        for hook in (
+            'id="doctor-panel"',
+            "data-doctor-panel",
+            "data-cooldown-clear-wrap",
+            "/ops/cooldown/clear",
+            "data-message-preview-summary",
+            "data-global-message-preview",
+        ):
+            self.assertIn(hook, home.text, hook)
+
+        logs_page = client.get("/ops/logs")
+        self.assertEqual(logs_page.status_code, 200)
+        for hook in ("data-logs-level", 'id="logs-bottom-btn"', 'id="logs-copy-btn"'):
+            self.assertIn(hook, logs_page.text, hook)
+
+
 if __name__ == "__main__":
     unittest.main()

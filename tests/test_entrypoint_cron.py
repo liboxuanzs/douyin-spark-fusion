@@ -153,6 +153,13 @@ class EntrypointCronTests(unittest.TestCase):
         self._run("TZ=Asia/Shanghai\n")
         self.assertFalse(os.path.exists(os.path.join(self.dir, "flow.cron")))
 
+    def test_security_guards_present_in_entrypoint_script(self):
+        with open(SCRIPT, encoding="utf-8") as handle:
+            src = handle.read()
+        self.assertIn("interpolate=False", src)
+        self.assertIn("_ENV_KEY_RE", src)
+        self.assertIn('.replace("\\r", "").replace("\\n", "")', src)
+
 
 if __name__ == "__main__":
     unittest.main()

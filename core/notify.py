@@ -250,7 +250,7 @@ def validate_url(url: Any) -> Tuple[bool, str]:
     if not text:
         return False, "通知地址为空"
     if any(ch.isspace() or ord(ch) < 32 for ch in text):
-        return False, "通知地址里不能包含空白或控制字符"
+        return False, "通知地址里不能包含空格或控制字符"
     try:
         parts = urllib.parse.urlsplit(text)
     except ValueError:

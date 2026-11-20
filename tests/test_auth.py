@@ -129,5 +129,41 @@ class LogoutWiringTests(unittest.TestCase):
         self.assertIn("request.cookies.get(", body)
 
 
+class AuthHardeningTests(unittest.TestCase):
+    """黑名单 FIFO 淘汰、非 ASCII 指纹安全比较与超长口令拒止。"""
+
+    def test_revoked_fifo_and_expired_pruning(self) -> None:
+        auth._REVOKED.clear()
+        self.addCleanup(auth._REVOKED.clear)
+        auth._REVOKED["expired_digest"] = 1.0
+        with mock.patch.object(auth.time, "monotonic", return_value=100000.0):
+            with mock.patch.object(auth.config, "session_max_age", return_value=60):
+                t0 = auth.issue_token("admin")
+                auth.revoke_token(t0)
+                self.assertNotIn("expired_digest", auth._REVOKED)
+                for i in range(auth._REVOKED_MAX):
+                    auth.revoke_token(f"tok-{i}")
+                t_newest = auth.issue_token("admin")
+                auth.revoke_token(t_newest)
+                self.assertEqual(len(auth._REVOKED), auth._REVOKED_MAX)
+                # 最早插入的 t0 按 FIFO 淘汰，最新拉黑的 t_newest 仍在黑名单内
+                self.assertEqual(auth.read_token(t0), "admin")
+                self.assertIsNone(auth.read_token(t_newest))
+
+    def test_non_ascii_fingerprint_mismatch_returns_none(self) -> None:
+        token = auth.issue_token("admin")
+        with mock.patch.object(auth.config, "credential_fingerprint", return_value="中文指纹-αβ"):
+            self.assertIsNone(auth.read_token(token))
+
+    def test_overlong_password_rejected_before_pbkdf2(self) -> None:
+        from webui import password as pwd_mod
+
+        digest = pwd_mod.hash_password("ValidPass-1234", iterations=1000, salt=b"0123456789abcdef")
+        too_long = "A" * (pwd_mod.MAX_VERIFY_LENGTH + 1)
+        with mock.patch.object(pwd_mod.hashlib, "pbkdf2_hmac", side_effect=AssertionError("不应进 PBKDF2")):
+            self.assertFalse(pwd_mod.verify_hash(too_long, digest))
+            self.assertFalse(pwd_mod.verify_plain(too_long, "ValidPass-1234"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3746,3 +3746,76 @@ html.dsf-page-enter .mobile-topbar {
   .proxy-input { flex: 1 1 100%; }
 }
 
+/* ==========================================================================
+   28. 面板增强：风控解冷操作栏、系统体检、内联预览、日志级别过滤
+   ========================================================================== */
+.cooldown-clear-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: -2px 0 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.cooldown-clear-bar[hidden] {
+  display: none;
+}
+
+.doctor-lines {
+  margin: 10px 0 14px;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+
+.doctor-lines[hidden] {
+  display: none;
+}
+
+.doctor-ok {
+  color: var(--success);
+}
+
+.doctor-warning {
+  color: var(--warning);
+}
+
+.doctor-error {
+  color: var(--danger);
+}
+
+.message-preview-inline {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.message-preview-warns {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.logs-level-filters {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.logs-level-btn.active {
+  background: var(--surface-3);
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+

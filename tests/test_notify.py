@@ -489,5 +489,49 @@ class PanelWiringTests(unittest.TestCase):
         self.assertIn('"notify-test", "notify", "test-notify"', source)
 
 
+class NotifySsrfAndScrubTests(unittest.TestCase):
+    """Webhook SSRF 防护、重定向二次校验与 URL 令牌脱敏。"""
+
+    def test_validate_url_blocks_metadata_and_link_local_allows_lan(self):
+        for bad in (
+            "file:///etc/passwd",
+            "ftp://example.com/hook",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fe80::1]/hook",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://0.0.0.0:8080/hook",
+        ):
+            ok, _reason = notify.validate_url(bad)
+            self.assertFalse(ok, bad)
+        for good in (
+            "http://192.168.1.10:8080/hook",
+            "http://127.0.0.1:9000/hook",
+            "https://sctapi.ftqq.com/SCT999.send",
+        ):
+            ok, reason = notify.validate_url(good)
+            self.assertTrue(ok, f"{good}: {reason}")
+
+    def test_safe_redirect_handler_rejects_metadata_target(self):
+        import urllib.error
+        import urllib.request
+
+        handler = notify._SafeRedirectHandler()
+        req = urllib.request.Request("https://hooks.example.com/start")
+        with self.assertRaises(urllib.error.URLError):
+            handler.redirect_request(
+                req, None, 302, "Found", {}, "http://169.254.169.254/latest/meta-data/"
+            )
+
+    def test_post_scrubs_secret_url_token_from_errors(self):
+        secret_url = "https://oapi.dingtalk.com/robot/send?access_token=SECRET-TOKEN-999"
+
+        def bad_opener(*_args, **_kwargs):
+            raise RuntimeError(f"failed hitting {secret_url}")
+
+        ok, detail = notify.post(secret_url, {"msgtype": "text"}, opener=bad_opener)
+        self.assertFalse(ok)
+        self.assertNotIn("SECRET-TOKEN-999", detail)
+
+
 if __name__ == "__main__":
     unittest.main()

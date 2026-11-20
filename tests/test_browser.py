@@ -236,5 +236,43 @@ class BrowserGeoOptionTests(unittest.TestCase):
         self.assertEqual(captured.get("locale"), "zh-CN")
 
 
+class BrowserSecurityAndPidTests(unittest.TestCase):
+    """Playwright 代理拆分、报错口令脱敏、EPERM 进程存活判定。"""
+
+    def test_playwright_proxy_splits_credentials_and_brackets_ipv6(self):
+        parsed = browser_mod._playwright_proxy("socks5://u:p@[::1]:1080")
+        self.assertEqual(
+            parsed,
+            {"server": "socks5://[::1]:1080", "username": "u", "password": "p"},
+        )
+
+    def test_launch_persistent_context_scrubs_proxy_password_on_error(self):
+        secret_proxy = "http://u1:supersecretpw@127.0.0.1:8888"
+        pw = types.SimpleNamespace()
+        pw.stop = lambda: None
+        chromium = types.SimpleNamespace()
+
+        def _boom(*_a, **_kw):
+            raise RuntimeError(f"failed via {secret_proxy}")
+
+        chromium.launch_persistent_context = _boom
+        pw.chromium = chromium
+        sync_mod = types.ModuleType("playwright.sync_api")
+        sync_mod.sync_playwright = lambda: types.SimpleNamespace(start=lambda: pw)
+        pkg = types.ModuleType("playwright")
+        pkg.__path__ = []
+        with mock.patch.dict(sys.modules, {"playwright": pkg, "playwright.sync_api": sync_mod}):
+            with mock.patch.dict("os.environ", {"BROWSER_BACKEND": "playwright"}):
+                with self.assertRaises(RuntimeError) as ctx:
+                    browser_mod.launch_persistent_context("/tmp/x", proxy=secret_proxy)
+        self.assertNotIn("supersecretpw", str(ctx.exception))
+
+    def test_pid_alive_treats_eperm_as_alive(self):
+        import errno
+
+        with mock.patch("core.browser.os.kill", side_effect=PermissionError(errno.EPERM, "nope")):
+            self.assertTrue(browser_mod._pid_alive(12345))
+
+
 if __name__ == "__main__":
     unittest.main()

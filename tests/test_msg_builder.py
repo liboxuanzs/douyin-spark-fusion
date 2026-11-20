@@ -147,5 +147,47 @@ class RequestHitokotoEmptyTests(unittest.TestCase):
             self.assertEqual(hitokoto.request_hitokoto(), "")
 
 
+class OpenAiFallbackTests(unittest.TestCase):
+    """build_message_with_openai 带超时且在空内容/异常时回落默认模板。"""
+
+    def test_empty_response_and_exception_fall_back_to_template(self) -> None:
+        captured = {}
+
+        class FakeCompletions:
+            def __init__(self, content=None, exc=None):
+                self._content = content
+                self._exc = exc
+
+            def create(self, **_kw):
+                if self._exc is not None:
+                    raise self._exc
+                msg = mock.Mock(content=self._content)
+                return mock.Mock(choices=[mock.Mock(message=msg)])
+
+        def make_fake_openai(content=None, exc=None):
+            mod = sys.modules.get("openai")
+            fake_mod = type(sys)("openai")
+
+            class FakeClient:
+                def __init__(self, **kw):
+                    captured.clear()
+                    captured.update(kw)
+                    self.chat = mock.Mock(completions=FakeCompletions(content=content, exc=exc))
+
+            fake_mod.OpenAI = FakeClient
+            return fake_mod
+
+        cfg = {
+            "openai": {"api_key": "sk-test", "model": "gpt-4o-mini"},
+            "messageTemplate": "保底火花模板",
+        }
+        with mock.patch.object(msg_builder, "get_config", return_value=cfg):
+            with mock.patch.dict(sys.modules, {"openai": make_fake_openai(content="   ")}):
+                self.assertEqual(msg_builder.build_message_with_openai(), "保底火花模板")
+                self.assertEqual(captured.get("timeout"), 15.0)
+            with mock.patch.dict(sys.modules, {"openai": make_fake_openai(exc=RuntimeError("timeout"))}):
+                self.assertEqual(msg_builder.build_message_with_openai(), "保底火花模板")
+
+
 if __name__ == "__main__":
     unittest.main()

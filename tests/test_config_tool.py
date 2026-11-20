@@ -1019,5 +1019,29 @@ class ProxyRoundTripTests(unittest.TestCase):
         self.assertEqual(models.Account(unique_id="111").proxy, "")
 
 
+class TunnelUrlTests(unittest.TestCase):
+    """tunnel 拼装与脱敏：坏端口明确报 ValueError 或不崩溃，IPv6 保留方括号。"""
+
+    def test_build_forward_url_rejects_bad_port_and_brackets_ipv6(self):
+        from configTool import tunnel
+
+        with self.assertRaises(ValueError):
+            tunnel.build_forward_url("wss://127.0.0.1:notaport")
+        url = tunnel.build_forward_url("wss://[::1]", "alice", "p:w")
+        self.assertIn("[::1]:443", url)
+        self.assertIn("alice:p%3Aw@", url)
+
+    def test_mask_credentials_handles_ipv6_and_bad_port(self):
+        from configTool import tunnel
+
+        self.assertEqual(
+            tunnel.mask_credentials("wss://u:secret@[::1]:443?path=/ws"),
+            "wss://u:***@[::1]:443?path=/ws",
+        )
+        masked_bad = tunnel.mask_credentials("wss://u:secret@127.0.0.1:bad")
+        self.assertNotIn("secret", masked_bad)
+        self.assertIn("127.0.0.1", masked_bad)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -194,5 +194,41 @@ class StateTests(unittest.TestCase):
         self.assertEqual(proxy.state_for("111", {"accounts": []}), {})
 
 
+class SecurityHardeningTests(unittest.TestCase):
+    """异常端口、IPv6 方括号、文本脱敏与 PROXY_STATE_FILE 覆盖。"""
+
+    def test_坏端口不会让_mask_和_describe_抛异常(self):
+        self.assertNotIn("secret", proxy.mask("http://user:secret@127.0.0.1:bad"))
+        self.assertEqual(proxy.describe("http://user:secret@127.0.0.1:bad"), "127.0.0.1")
+        self.assertEqual(proxy.describe("http://user:secret@[::1"), "出口地址写坏了")
+
+    def test_ipv6_保留方括号且隐藏口令(self):
+        masked = proxy.mask("http://alice:pw123@[::1]:8080")
+        self.assertEqual(masked, "http://alice:***@[::1]:8080")
+        self.assertEqual(proxy.describe("http://alice:pw123@[::1]:8080"), "[::1]:8080")
+
+    def test_scrub_text_脱敏代理口令与账密段(self):
+        raw = "connect http://bob:topsecret@10.0.0.2:1080 failed (secret=topsecret)"
+        cleaned = proxy.scrub_text(raw, "http://bob:topsecret@10.0.0.2:1080")
+        self.assertNotIn("topsecret", cleaned)
+        self.assertNotIn("bob:", cleaned)
+        self.assertIn("10.0.0.2:1080", cleaned)
+
+    def test_proxy_state_file_环境变量可覆盖(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "custom_proxy.json")
+            old = os.environ.get("PROXY_STATE_FILE")
+            os.environ["PROXY_STATE_FILE"] = target
+            try:
+                self.assertTrue(proxy.write_state({"accounts": {"99": {"ip": "9.9.9.9"}}}))
+                self.assertTrue(os.path.exists(target))
+                self.assertEqual(proxy.read_state()["accounts"]["99"]["ip"], "9.9.9.9")
+            finally:
+                if old is None:
+                    os.environ.pop("PROXY_STATE_FILE", None)
+                else:
+                    os.environ["PROXY_STATE_FILE"] = old
+
+
 if __name__ == "__main__":
     unittest.main()

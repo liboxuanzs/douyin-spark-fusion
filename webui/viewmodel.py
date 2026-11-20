@@ -1885,6 +1885,9 @@ def overview_payload(view: Dict[str, Any], *, now_iso: str = "", tz: str = "") -
         "login": {
             "active": bool(login_session.get("active")),
         },
+        "cooldown": {
+            "active": bool((view.get("cooldown") or {}).get("active")),
+        },
         "schedule": {
             "nextTriggerAt": schedule.get("nextTriggerAt", ""),
             "label": schedule.get("label", ""),

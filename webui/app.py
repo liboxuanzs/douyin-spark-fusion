@@ -2998,6 +2998,49 @@ def create_app() -> FastAPI:
             )
         return JSONResponse(payload, status_code=200 if payload.get("ok") else 409)
 
+    @app.get("/api/ops/doctor")
+    def api_ops_doctor(request: Request) -> Response:
+        """按需运行系统体检（账本、定时器、面板服务、连续失败、磁盘空间）。"""
+        if current_user(request) is None:
+            return JSONResponse({"ok": False, "error": "未登录"}, status_code=401)
+        store.refresh_env()
+        from core import doctor as doctor_mod  # 惰性导入：保持 webui.app import 纯净性
+
+        report = doctor_mod.diagnose(
+            web=doctor_mod.service_state(),
+            disk=doctor_mod.disk_state(),
+        )
+        return JSONResponse(
+            {"ok": True, "report": report},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/ops/cooldown/clear")
+    def ops_cooldown_clear(request: Request) -> Response:
+        """人工提前解除风控冷却（删掉 rate_limit 状态文件）。"""
+        as_html = wants_html(request)
+        if current_user(request) is None:
+            if as_html:
+                return RedirectResponse(url="/login?next=/", status_code=303)
+            return JSONResponse({"ok": False, "error": "未登录"}, status_code=401)
+        if not _csrf_ok(request):
+            if as_html:
+                return redirect_with(request, path="/", error="跨站请求被拒绝（Origin/Referer 不同源）")
+            return JSONResponse({"ok": False, "error": "跨站请求被拒绝"}, status_code=403)
+
+        from core.limit_guard import LimitGuard  # 惰性导入：保持 webui.app import 纯净性
+
+        cleared = LimitGuard(path=config.rate_limit_file()).clear()
+        _log("面板人工解除了风控冷却" if cleared else "面板请求解除风控冷却（当前未处于冷却中）")
+        message = (
+            "已解除风控冷却，可恢复手动或定时运行"
+            if cleared
+            else "当前没有进行中的风控冷却"
+        )
+        if as_html:
+            return redirect_with(request, path="/", saved=message)
+        return JSONResponse({"ok": True, "cleared": bool(cleared), "message": message})
+
     @app.post("/ops/account/enabled")
     def ops_account_enabled(request: Request, unique_id: str = Form(""),
                             enabled: str = Form("")) -> Response:

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,8 +34,11 @@ from core.util_time import human_duration, iso, now, parse_iso
 
 __all__ = [
     "DEFAULT_SILENCE_HOURS",
+    "DISK_CRITICAL_MB",
+    "DISK_WARN_MB",
     "OUTCOME_DEPTH",
     "SERVICE_PROPERTIES",
+    "disk_state",
     "SILENCE_KEY",
     "TIMER_UNIT",
     "WEB_UNIT",
@@ -90,6 +94,10 @@ SERVICE_PROPERTIES = (
 
 #: 判断「连续失败」时往前看几条记录：3 条就够定性，5 条留出一次网页重试的余量。
 OUTCOME_DEPTH = 5
+
+#: 磁盘剩余低于这些 MB 数时提醒 / 报警（避免写爆日志或浏览器缓存直接断发）。
+DISK_WARN_MB = 2048
+DISK_CRITICAL_MB = 512
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +461,38 @@ def _minute_text(stamp: Any) -> str:
     return parsed.strftime("%m-%d %H:%M")
 
 
+def disk_state(path: Optional[str] = None) -> Dict[str, Any]:
+    """检查日志/运行目录所在分区的磁盘剩余空间（纯 stdlib，绝不抛异常）。"""
+    target = path or _env_path("RUN_LEDGER_FILE", "logs/runs.jsonl")
+    probe = os.path.abspath(str(target or "."))
+    if os.path.isfile(probe) or not os.path.exists(probe):
+        probe = os.path.dirname(probe) or "."
+    while probe and not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if not parent or parent == probe:
+            probe = "."
+            break
+        probe = parent
+    target_dir = probe or "."
+    try:
+        usage = shutil.disk_usage(target_dir)
+    except OSError as exc:
+        return {"available": False, "path": target_dir, "error": str(exc)}
+    total = int(getattr(usage, "total", 0) or 0)
+    free = int(getattr(usage, "free", 0) or 0)
+    used = int(getattr(usage, "used", max(0, total - free)) or 0)
+    return {
+        "available": True,
+        "path": target_dir,
+        "free_bytes": free,
+        "total_bytes": total,
+        "used_bytes": used,
+        "free_mb": round(free / (1024 * 1024), 1),
+        "total_gb": round(total / (1024 ** 3), 1),
+        "used_percent": round(used / total * 100, 1) if total else 0.0,
+    }
+
+
 def diagnose(
     *,
     now_dt: Optional[datetime] = None,
@@ -460,6 +500,7 @@ def diagnose(
     users: Optional[Sequence[Dict[str, Any]]] = None,
     timer: Optional[Dict[str, Any]] = None,
     web: Optional[Dict[str, Any]] = None,
+    disk: Optional[Dict[str, Any]] = None,
     threshold: Optional[float] = None,
     ledger_path: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -630,8 +671,29 @@ def diagnose(
                     f"{reason}）—— 偶发一次可能是限流/网络，连着 3 轮才升级成故障"
                 )
 
+    if disk is not None and disk.get("available"):
+        free_mb = float(disk.get("free_mb") or 0)
+        total_gb = float(disk.get("total_gb") or 0)
+        used_pct = float(disk.get("used_percent") or 0)
+        if free_mb < DISK_CRITICAL_MB:
+            problems.append("disk_critical")
+            lines.append(
+                f"⛔ 磁盘可用空间仅剩 {free_mb:.0f} MB（总 {total_gb:.1f} GB，已用 {used_pct:.0f}%）"
+                "—— 随时可能写不下日志或浏览器缓存，请尽快到「磁盘与资料目录」清理"
+            )
+        elif free_mb < DISK_WARN_MB:
+            problems.append("disk_low")
+            lines.append(
+                f"⚠️ 磁盘可用空间偏低：还剩 {free_mb:.0f} MB（已用 {used_pct:.0f}%）"
+                "—— 建议到「磁盘与资料目录」清理旧浏览器缓存"
+            )
+        else:
+            lines.append(
+                f"✅ 磁盘可用空间充足：还剩 {free_mb / 1024:.1f} GB（已用 {used_pct:.0f}%）"
+            )
+
     severe = bool(
-        {"no_ledger", "no_run", "silent", "timer_inactive", "web_down", "account_dead"}
+        {"no_ledger", "no_run", "silent", "timer_inactive", "web_down", "account_dead", "disk_critical"}
         & set(problems)
     )
     level = "error" if severe else ("warning" if problems else "ok")
@@ -662,6 +724,7 @@ def diagnose(
         },
         "timer": timer_info,
         "web": web_info or {},
+        "disk": disk or {},
         "accounts": accounts,
         "outcomes": outcomes,
         "checked_at": iso(at),
@@ -794,7 +857,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               file=sys.stderr)
         return 2
 
-    report = diagnose(web=service_state())
+    report = diagnose(web=service_state(), disk=disk_state())
     if "--json" in args:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:

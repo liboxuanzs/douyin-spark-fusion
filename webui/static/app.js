@@ -949,6 +949,9 @@
             : schedule.timerText || "",
     );
     updateAccounts(data.accounts || []);
+    document.querySelectorAll("[data-cooldown-clear-wrap]").forEach((node) => {
+      node.hidden = !(data.cooldown && data.cooldown.active);
+    });
     const login = data.login || {};
     updateDisableWhileRunning(
       Boolean(task.running),
@@ -1948,4 +1951,318 @@ window.addEventListener("DOMContentLoaded", renderIcons);
     event.preventDefault();
     run(button);
   });
+})();
+
+// -- 26. 系统体检：展开时按需拉 /api/ops/doctor ----------------------------
+(() => {
+  const panel = document.querySelector("[data-doctor-panel]");
+  if (!panel) return;
+
+  const tailEl = panel.querySelector("[data-doctor-tail]");
+  const statusEl = panel.querySelector("[data-doctor-status]");
+  const headlineEl = panel.querySelector("[data-doctor-headline]");
+  const linesEl = panel.querySelector("[data-doctor-lines]");
+  const refreshBtn = panel.querySelector("[data-doctor-refresh]");
+  const labelEl = refreshBtn ? refreshBtn.querySelector("span") : null;
+  let loaded = false;
+  let loading = false;
+
+  const setText = (node, text) => {
+    if (node) node.textContent = text == null ? "" : String(text);
+  };
+
+  const renderReport = (report) => {
+    const info = report || {};
+    const level = info.level || (info.ok ? "ok" : "error");
+    const tailText =
+      level === "ok" ? "一切正常" : level === "warning" ? "有提醒" : "发现问题";
+    setText(tailEl, tailText);
+    if (headlineEl) {
+      headlineEl.hidden = !info.headline;
+      headlineEl.className = "notice-inline doctor-" + level;
+      setText(headlineEl, info.headline || "");
+    }
+    if (linesEl) {
+      linesEl.replaceChildren();
+      const lines = Array.isArray(info.lines) ? info.lines : [];
+      lines.forEach((text) => {
+        const li = document.createElement("li");
+        li.textContent = String(text || "");
+        linesEl.appendChild(li);
+      });
+      linesEl.hidden = lines.length === 0;
+    }
+    setText(
+      statusEl,
+      info.checked_at ? `最近体检：${String(info.checked_at)}` : "体检完成。",
+    );
+  };
+
+  const runDoctor = async () => {
+    if (loading) return;
+    loading = true;
+    if (refreshBtn) refreshBtn.disabled = true;
+    const restore = labelEl ? labelEl.textContent : "重新体检";
+    setText(labelEl, "体检中…");
+    setText(statusEl, "正在检查账本、定时器、面板服务与磁盘空间…");
+    try {
+      const resp = await fetch("/api/ops/doctor", {
+        credentials: "same-origin",
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
+      if (resp.status === 401) {
+        setText(statusEl, "登录已过期，请刷新页面后重新登录");
+        return;
+      }
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data || !data.ok || !data.report) {
+        setText(
+          statusEl,
+          (data && data.error) || "体检失败：面板未能读取检查结果，请稍后再试",
+        );
+        return;
+      }
+      loaded = true;
+      renderReport(data.report);
+    } catch (_err) {
+      setText(statusEl, "体检失败：请求没送到，请稍后再试");
+    } finally {
+      loading = false;
+      if (refreshBtn) refreshBtn.disabled = false;
+      setText(labelEl, restore || "重新体检");
+    }
+  };
+
+  panel.addEventListener("toggle", () => {
+    if (panel.open && !loaded) {
+      runDoctor();
+    }
+  });
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", runDoctor);
+  }
+})();
+
+// -- 27. 发送内容实时预览（纯客户端复刻 core/msg_preview.py 口径） ---------
+(() => {
+  const ZERO_WIDTH_RE = /[\u200b\u200c\u200d\u2060\ufeff]/g;
+  const ZERO_WIDTH_TEST = /[\u200b\u200c\u200d\u2060\ufeff]/;
+  const LOOKALIKE_RE = /\[\s*api\s*\]|【\s*api\s*】/i;
+  const API_TOKEN = "[API]";
+  const SAMPLE_LINE = "今天也要开心呀";
+  const LINE_SOFT_LIMIT = 200;
+  const MESSAGE_SOFT_LIMIT = 500;
+
+  const normalizeTemplate = (raw) => {
+    const text = String(raw == null ? "" : raw);
+    if (!text) return "";
+    return text
+      .replace(/\\r\\n/g, "\\n")
+      .replace(/\\n/g, "\n")
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "\n");
+  };
+
+  const buildPreview = (template) => {
+    const normalized = normalizeTemplate(template);
+    const lines = [];
+    const warnings = [];
+    let blankLines = 0;
+    let zeroWidthLines = 0;
+    let paddedLines = 0;
+    let lookalikeLines = 0;
+    let hasApi = false;
+
+    normalized.split("\n").forEach((rawLine) => {
+      if (ZERO_WIDTH_TEST.test(rawLine)) zeroWidthLines += 1;
+      const visible = rawLine.replace(ZERO_WIDTH_RE, "");
+      const stripped = visible.trim();
+      if (!stripped) {
+        blankLines += 1;
+        return;
+      }
+      if (visible !== stripped) paddedLines += 1;
+      if (LOOKALIKE_RE.test(stripped) && !stripped.includes(API_TOKEN)) {
+        lookalikeLines += 1;
+      }
+      const usedSample = stripped.includes(API_TOKEN);
+      if (usedSample) hasApi = true;
+      lines.push({
+        text: stripped.split(API_TOKEN).join(SAMPLE_LINE),
+        sample: usedSample,
+      });
+    });
+
+    const chars = lines.reduce(
+      (acc, item) => acc + item.text.split(SAMPLE_LINE).join("").length,
+      0,
+    );
+    const charsWithSample = lines.reduce((acc, item) => acc + item.text.length, 0);
+
+    if (zeroWidthLines) {
+      warnings.push({
+        code: "zero_width",
+        level: "info",
+        text: `有 ${zeroWidthLines} 行含零宽字符（肉眼看不见），发送前会被删掉。`,
+      });
+    }
+    if (paddedLines) {
+      warnings.push({
+        code: "padded",
+        level: "info",
+        text: `有 ${paddedLines} 行首尾带空格，发送时会被去掉。`,
+      });
+    }
+    if (blankLines) {
+      warnings.push({
+        code: "blank_line",
+        level: "info",
+        text: `有 ${blankLines} 行只有空白，发送时整行丢掉（不计入行数）。`,
+      });
+    }
+    if (lookalikeLines) {
+      warnings.push({
+        code: "api_case",
+        level: "warn",
+        text: `有 ${lookalikeLines} 行写了 [api]/【API】这类占位符 —— 只认大写方括号 [API]，现在它会原样发给好友。`,
+      });
+    }
+    if (hasApi && lines.length === 1 && lines[0].text === SAMPLE_LINE) {
+      warnings.push({
+        code: "api_only",
+        level: "warn",
+        text: "整条只有 [API]：一言取不到时这条会变成空消息，那一轮整条不发。",
+      });
+    }
+    if (!lines.length) {
+      warnings.push({
+        code: "empty",
+        level: "warn",
+        text: "没有可发送的内容：真的跑起来时这一轮会记输入失败，什么都不发。",
+      });
+    }
+    const longLines = [];
+    lines.forEach((item, idx) => {
+      if (item.text.length > LINE_SOFT_LIMIT) {
+        longLines.push([idx + 1, item.text.length]);
+      }
+    });
+    if (longLines.length) {
+      const [num, len] = longLines[0];
+      const more = longLines.length > 1 ? `（另有 ${longLines.length - 1} 行也超）` : "";
+      warnings.push({
+        code: "line_long",
+        level: "warn",
+        text: `预览第 ${num} 行 ${len} 字，超过 ${LINE_SOFT_LIMIT} 字${more}，输入框可能截断或分条。`,
+      });
+    }
+    if (charsWithSample > MESSAGE_SOFT_LIMIT) {
+      warnings.push({
+        code: "message_long",
+        level: "warn",
+        text: `整条约 ${charsWithSample} 字，超过 ${MESSAGE_SOFT_LIMIT} 字，好友那边可能显示不全。`,
+      });
+    }
+
+    let summary = "0 行 · 没有内容";
+    if (lines.length) {
+      summary = `${lines.length} 行 · ${chars} 字`;
+      if (hasApi) summary += `（含示例一言 ${charsWithSample} 字）`;
+    }
+    return { lines, warnings, summary };
+  };
+
+  const renderPreviewBlock = (block, previewData, sourceLabel) => {
+    if (!block) return;
+    const summaryEl = block.querySelector("[data-message-preview-summary]");
+    const linesEl = block.querySelector("[data-message-preview-lines]");
+    const warnsEl = block.querySelector("[data-message-preview-warns]");
+    if (summaryEl) {
+      summaryEl.textContent = sourceLabel
+        ? `${sourceLabel} · ${previewData.summary}`
+        : previewData.summary;
+    }
+    if (linesEl) {
+      linesEl.replaceChildren();
+      previewData.lines.forEach((line) => {
+        const li = document.createElement("li");
+        li.className = "message-preview-line" + (line.sample ? " is-sample" : "");
+        if (line.sample) {
+          li.title = "示例一言，实际每个好友各取一条";
+        }
+        li.textContent = line.text;
+        linesEl.appendChild(li);
+      });
+      linesEl.hidden = previewData.lines.length === 0;
+    }
+    if (warnsEl) {
+      warnsEl.replaceChildren();
+      previewData.warnings.forEach((warn) => {
+        const p = document.createElement("p");
+        p.className = "message-warn message-warn-" + warn.level;
+        p.setAttribute("data-preview-warn", warn.code);
+        p.textContent = warn.text;
+        warnsEl.appendChild(p);
+      });
+    }
+  };
+
+  const globalInput = document.getElementById("cfg-MESSAGE_TEMPLATE");
+  const readGlobalTemplate = () => {
+    if (globalInput) return String(globalInput.value || "");
+    const form = document.querySelector("[data-message-form][data-global-template]");
+    return form ? String(form.dataset.globalTemplate || "") : "";
+  };
+
+  const updateAccountForm = (form) => {
+    if (!form) return;
+    const textarea = form.querySelector("[data-message-input]");
+    const block = form.querySelector("[data-message-preview-block]");
+    if (!textarea || !block) return;
+    const own = String(textarea.value || "");
+    const hasOwn = own.trim().length > 0;
+    const effective = hasOwn ? own : readGlobalTemplate();
+    const label = hasOwn ? "这个账号单独配置" : "全局模板";
+    renderPreviewBlock(block, buildPreview(effective), label);
+  };
+
+  document.querySelectorAll("[data-message-form]").forEach((form) => {
+    const textarea = form.querySelector("[data-message-input]");
+    if (!textarea) return;
+    textarea.addEventListener("input", () => updateAccountForm(form));
+  });
+
+  if (globalInput) {
+    const updateGlobal = () => {
+      const value = String(globalInput.value || "");
+      const previewData = buildPreview(value);
+      renderPreviewBlock(
+        document.querySelector("[data-global-message-preview]"),
+        previewData,
+        "",
+      );
+      renderPreviewBlock(
+        document.querySelector("[data-message-template-preview]"),
+        previewData,
+        "",
+      );
+      const summaryNode = document.querySelector("[data-global-template-summary]");
+      if (summaryNode) {
+        summaryNode.textContent = `好友会收到的样子：${previewData.summary}`;
+      }
+      document.querySelectorAll("[data-message-raw]").forEach((node) => {
+        node.textContent = value;
+      });
+      document.querySelectorAll("[data-message-form]").forEach((form) => {
+        form.dataset.globalTemplate = value;
+        const textarea = form.querySelector("[data-message-input]");
+        if (textarea) textarea.placeholder = value;
+        if (!textarea || !String(textarea.value || "").trim()) {
+          updateAccountForm(form);
+        }
+      });
+    };
+    globalInput.addEventListener("input", updateGlobal);
+  }
 })();
