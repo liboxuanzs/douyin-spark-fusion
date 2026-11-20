@@ -25,6 +25,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -698,13 +699,24 @@ def _read_state(path: str) -> Dict[str, Any]:
 
 
 def _write_state(path: str, state: Dict[str, Any]) -> None:
+    tmp = ""
     try:
         parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as handle:
+        fd, tmp = tempfile.mkstemp(
+            dir=parent or ".", prefix=".doctor-state-", suffix=".tmp"
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(state, handle, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        tmp = ""
     except OSError as exc:  # 通知去重失败不能影响体检结论
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         _warn(f"体检状态写不进去（{path}）：{type(exc).__name__}: {exc}")
 
 

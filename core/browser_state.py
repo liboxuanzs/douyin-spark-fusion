@@ -68,7 +68,7 @@ def state_dir() -> Path:
 def state_path(unique_id) -> Path | None:
     """`<状态目录>/<抖音号>.json`；抖音号不合法时返回 None（宁可不存，也别存到怪路径）。"""
     uid = str(unique_id or "").strip()
-    if not _NAME_RE.match(uid):
+    if not _NAME_RE.match(uid) or uid in (".", "..") or not any(ch.isalnum() for ch in uid):
         return None
     return state_dir() / f"{uid}.json"
 

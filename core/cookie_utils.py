@@ -219,7 +219,7 @@ def data_uri_bytes(uri: str):
 def env_key_for(unique_id: str) -> str:
     """`COOKIES_<抖音号>`；抖音号不合法时抛 ValueError（宁可不写，也别写出个怪键）。"""
     uid = str(unique_id or "").strip()
-    if not UNIQUE_ID_RE.match(uid):
+    if not UNIQUE_ID_RE.match(uid) or uid in (".", "..") or not any(ch.isalnum() for ch in uid):
         raise ValueError(f"抖音号不合法，无法作为环境变量名：{uid!r}")
     return f"COOKIES_{uid.upper()}"
 

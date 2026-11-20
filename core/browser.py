@@ -12,11 +12,16 @@
    成功；回落时优先用 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` / `CLOAKBROWSER_BINARY_PATH`
    指定的二进制，其次 `channel="chrome"` 复用系统 Chrome。两条路都实测可用。
 """
+import errno
 import os
 import re
+import sys
 import time
 import traceback
+from typing import Dict, Optional
+from urllib.parse import unquote, urlsplit
 
+from core import proxy as proxy_mod
 from utils.config import DEBUG, get_config
 from utils.logger import setup_logger
 
@@ -148,6 +153,35 @@ def chrome_args(fingerprint=None):
     return args
 
 
+def _playwright_proxy(proxy: Optional[str]) -> Optional[Dict[str, str]]:
+    """Split Playwright proxy credentials out of server URL (Playwright rejects user:pass in server)."""
+    text = proxy_mod.normalize(proxy)
+    if not text:
+        return None
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return {"server": text}
+    if parts.username is not None or parts.password is not None:
+        host = parts.hostname or ""
+        if host:
+            host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+            try:
+                port = parts.port
+            except ValueError:
+                port = None
+            server = f"{parts.scheme}://{host_fmt}:{port}" if port else f"{parts.scheme}://{host_fmt}"
+        else:
+            server = text
+        out: Dict[str, str] = {"server": server}
+        if parts.username is not None:
+            out["username"] = unquote(parts.username)
+        if parts.password is not None:
+            out["password"] = unquote(parts.password)
+        return out
+    return {"server": text}
+
+
 def _launch_cloakbrowser(headless, args, proxy):
     from cloakbrowser import launch          # 惰性：没装也要能 import 本模块
     kw = {"headless": headless, "humanize": True, "args": args}
@@ -170,8 +204,9 @@ def _launch_playwright(headless, args, proxy):
         # 实测可用的兜底：系统 Chrome（不带 channel 参数时 Playwright 会去找自己
         # 下载的 Chromium，机房下不保证存在）。
         kw["executable_path"] = "/opt/google/chrome/chrome"
-    if proxy:
-        kw["proxy"] = {"server": proxy}
+    pw_proxy = _playwright_proxy(proxy)
+    if pw_proxy:
+        kw["proxy"] = pw_proxy
     try:
         browser = pw.chromium.launch(**kw)
     except BaseException:
@@ -224,8 +259,9 @@ def launch_persistent_context(profile_dir, *, fingerprint=None, proxy=None,
                     kw["channel"] = os.environ["PLAYWRIGHT_CHANNEL"]
                 elif os.name != "nt" and os.path.exists("/opt/google/chrome/chrome"):
                     kw["executable_path"] = "/opt/google/chrome/chrome"
-                if proxy:
-                    kw["proxy"] = {"server": proxy}
+                pw_proxy = _playwright_proxy(proxy)
+                if pw_proxy:
+                    kw["proxy"] = pw_proxy
                 try:
                     ctx = pw.chromium.launch_persistent_context(profile_dir, **kw)
                 except BaseException:
@@ -238,10 +274,11 @@ def launch_persistent_context(profile_dir, *, fingerprint=None, proxy=None,
                 return ctx
             raise ValueError(f"未知的 BROWSER_BACKEND：{backend}")
         except Exception as e:                       # noqa: BLE001 —— 要跨后端串起来报
-            errors.append(f"{name}: {type(e).__name__}: {e}")
-            if "Executable doesn't exist" in str(e):
-                errors[-1] += "（浏览器可执行文件不存在，请先安装浏览器或设置 CLOAKBROWSER_BINARY_PATH）"
-            traceback.print_exc()
+            msg = proxy_mod.scrub_text(f"{name}: {type(e).__name__}: {e}", proxy or "")
+            if "Executable doesn't exist" in msg:
+                msg += "（浏览器可执行文件不存在，请先安装浏览器或设置 CLOAKBROWSER_BINARY_PATH）"
+            errors.append(msg)
+            sys.stderr.write(proxy_mod.scrub_text(traceback.format_exc(), proxy or ""))
     raise RuntimeError("浏览器启动失败 —— " + " | ".join(errors))
 
 
@@ -332,10 +369,11 @@ def get_browser(fingerprint=None, proxy=None):
                 return _launch_playwright(headless, args, proxyAddress)
             raise ValueError(f"未知的 BROWSER_BACKEND：{backend}")
         except Exception as e:                       # noqa: BLE001 —— 要跨后端串起来报
-            errors.append(f"{name}: {type(e).__name__}: {e}")
-            if "Executable doesn't exist" in str(e):
-                errors[-1] += "（浏览器可执行文件不存在，请先安装浏览器或设置 CLOAKBROWSER_BINARY_PATH）"
-            traceback.print_exc()
+            msg = proxy_mod.scrub_text(f"{name}: {type(e).__name__}: {e}", proxyAddress or "")
+            if "Executable doesn't exist" in msg:
+                msg += "（浏览器可执行文件不存在，请先安装浏览器或设置 CLOAKBROWSER_BINARY_PATH）"
+            errors.append(msg)
+            sys.stderr.write(proxy_mod.scrub_text(traceback.format_exc(), proxyAddress or ""))
     raise RuntimeError("浏览器启动失败 —— " + " | ".join(errors))
 
 
@@ -402,6 +440,8 @@ def kill_profile_processes(profile_dir, *, grace: float = 3.0) -> int:
 def _pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
-    except OSError:
-        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        return exc.errno == errno.EPERM
     return True

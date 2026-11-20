@@ -31,9 +31,11 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -49,6 +51,7 @@ from core import maintenance
 from core import notify as notify_mod
 from core import proxy as proxy_mod
 from core import streak as streak_mod
+from core.util_time import iso, now
 
 __all__ = ["build_context", "create_app", "run_once", "start_run_thread"]
 
@@ -251,7 +254,10 @@ def build_context(
     view["login"] = login_view()
     # 账号卡要把"目标好友勾选"一起带上：同一批账号在页面上只出现一次
     view["account_cards"] = merge_account_rows(
-        view["accounts"], view["login"].get("accounts") or []
+        view["accounts"],
+        view["login"].get("accounts") or [],
+        cfg=cfg,
+        proxy_state=proxy_state,
     )
     # 可改的运行配置：值取自 .env **原文**（不是 cfg 里加工过的展示值），
     # 并且把"现在就写错了"的键标出来（那些值 next run 会让 get_config() 抛异常）。
@@ -290,6 +296,13 @@ def build_context(
     }
 
 
+def _sanitize_overview_account(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure account snapshot JSON returned by /api/overview never leaks proxy credentials."""
+    item = dict(raw)
+    item["proxy"] = proxy_mod.mask(item.get("proxy") or "")
+    return item
+
+
 def _payload(context: Dict[str, Any]) -> Dict[str, Any]:
     """把上下文压成 ``/api/overview`` 的 JSON（前端每 5 秒轮询它）。"""
     lock = context["lock"]
@@ -308,7 +321,7 @@ def _payload(context: Dict[str, Any]) -> Dict[str, Any]:
         "cooldown": rate_limit.as_dict(),
         "last_run": last.summary() if last is not None else None,
         "runs": [record.summary() for record in context["records"]],
-        "accounts": [account.as_dict() for account in context["accounts"]],
+        "accounts": [_sanitize_overview_account(account.as_dict()) for account in context["accounts"]],
         "config": context["config"].as_dict(),
         "log_file": context["log_file"],
         "ledger_file": context["ledger_file"],
@@ -658,27 +671,24 @@ def _csrf_ok(request: Request) -> bool:
             # 沙箱 iframe / file:// 之类的不透明来源：没有理由驱动这个面板
             return False
         try:
-            parts = urlsplit(raw)
+            parts = urlsplit(raw.strip())
         except ValueError:
             return False
         if not parts.scheme or not parts.netloc:
-            continue
-        return f"{parts.scheme}://{parts.netloc}" in expected
+            return False
+        return f"{parts.scheme.lower()}://{parts.netloc.lower()}" in expected
     return True  # 非浏览器客户端（curl / 测试 / 探针）不带这些头
 
 
 _HOST_CACHE: Optional[set] = None
 
 
-def _local_host_names() -> set:
-    """本机可以被称为的名字（缓存一次，别每个请求都去解析）。"""
+def _base_local_host_names() -> set:
+    """本机 OS 与监听地址相关的名字（缓存一次，不把 WEBUI_TRUSTED_HOSTS 焊死）。"""
     global _HOST_CACHE
     if _HOST_CACHE is not None:
         return _HOST_CACHE
     names = {"127.0.0.1", "localhost", "::1", "[::1]"}
-    bind = (config.webui_host() or "").strip().lower()
-    if bind and bind not in ("0.0.0.0", "::"):
-        names.add(bind)
     try:
         import socket
 
@@ -687,11 +697,20 @@ def _local_host_names() -> set:
             names.add(str(info[4][0]).lower())
     except Exception:  # noqa: BLE001 - 解析不了就只认上面那些
         pass
+    _HOST_CACHE = names
+    return names
+
+
+def _local_host_names() -> set:
+    """本机可信 Host 列表：基础本机名 + 动态读取 BIND/WEBUI_TRUSTED_HOSTS。"""
+    names = set(_base_local_host_names())
+    bind = (config.webui_host() or "").strip().lower()
+    if bind and bind not in ("0.0.0.0", "::", "[::]"):
+        names.add(bind)
     for extra in (os.getenv("WEBUI_TRUSTED_HOSTS") or "").split(","):
         extra = extra.strip().lower()
         if extra:
             names.add(extra)
-    _HOST_CACHE = names
     return names
 
 
@@ -724,8 +743,8 @@ def _host_trusted(host: str) -> bool:
 
 
 def _expected_origins(request: Request) -> set:
-    host = request.headers.get("host", "")
-    scheme = request.url.scheme or "http"
+    host = (request.headers.get("host") or "").strip().lower()
+    scheme = (request.url.scheme or "http").lower()
     origins = {f"http://{host}", f"https://{host}"}
     origins.add(f"{scheme}://{host}")
     return origins
@@ -744,10 +763,23 @@ def _safe_next(value: str) -> str:
     只判断 `startswith("/")` 是不够的：`//evil.example` 是**协议相对 URL**，
     浏览器会拿它当 `https://evil.example` 跳过去 —— 于是真面板发出去的
     跳转可以被钓鱼页复用。`/\\evil.example` 同理（部分浏览器把反斜杠当斜杠）。
-    只接受单个 `/` 开头的本站路径，其余一律回首页。
+    只接受单个 `/` 开头的本站相对路径，其余一律回首页。
     """
-    text = str(value or "").strip()
-    if not text.startswith("/") or text.startswith("//") or text.startswith("/\\"):
+    raw = str(value or "")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return "/"
+    text = raw.strip()
+    if (
+        not text.startswith("/")
+        or text.startswith("//")
+        or "\\" in text
+    ):
+        return "/"
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return "/"
+    if parts.scheme or parts.netloc:
         return "/"
     return text
 
@@ -909,7 +941,7 @@ def require_login(request: Request) -> Optional[Response]:
     target = request.url.path or "/"
     if request.url.query:
         target = f"{target}?{request.url.query}"
-    return RedirectResponse(url=f"/login?next={target}", status_code=303)
+    return RedirectResponse(url=f"/login?next={quote(target, safe='/')}", status_code=303)
 
 
 def _check_password(candidate: str) -> bool:
@@ -995,6 +1027,7 @@ def _login_context(
         "auth_mode": config.webui_auth_mode(),
         "host": config.webui_host(),
         "loopback": config.is_loopback_host(config.normalize_bind_host(config.webui_host())),
+        "csp_nonce": getattr(getattr(request, "state", None), "csp_nonce", ""),
     }
 
 
@@ -1041,6 +1074,7 @@ def view_context(
     context["user"] = user
     context["current_user"] = user
     context["flash"] = flash_from_query(request.query_params)
+    context["csp_nonce"] = getattr(getattr(request, "state", None), "csp_nonce", "")
     return context
 
 
@@ -1623,6 +1657,17 @@ def _requeue_deny(request: Request, message: str, *, as_html: bool,
     return JSONResponse(body, status_code=400)
 
 
+def _account_proxy_or_none(unique_id: str) -> Optional[str]:
+    """Read per-account proxy if configured; return None to fall back cleanly."""
+    uid = str(unique_id or "").strip()
+    if not uid:
+        return None
+    try:
+        return envfile.account_proxy(uid) or None
+    except Exception:  # noqa: BLE001 - 读不到配置时按默认逻辑走，不能拖垮启动
+        return None
+
+
 def start_login_session(
     *, unique_id: str = "", username: str = "", fingerprint: str = "",
 ) -> Dict[str, Any]:
@@ -1736,6 +1781,7 @@ def start_login_session(
             session = qr_login.start_session(
                 login_profile_dir(unique_id),
                 fingerprint=str(fingerprint or "").strip(),
+                proxy=_account_proxy_or_none(unique_id),
                 ttl=ttl,
                 on_success=on_success,
             )
@@ -1951,7 +1997,9 @@ def friend_picker(saved, scanned, *, scan_active: bool = False) -> Dict[str, Any
             "scan_active": bool(scan_active)}
 
 
-def merge_account_rows(cards, rows) -> List[Dict[str, Any]]:
+def merge_account_rows(
+    cards, rows, *, cfg: Any = None, proxy_state: Any = None
+) -> List[Dict[str, Any]]:
     """把「扫码登录」那份账号行（cookie 状态 / 设备标识 / 目标好友选择器）合进总览账号卡。
 
     两边的账号都来自 `TASKS`，所以正常是一一对应；这样页面上同一批账号只出现一次，
@@ -1976,14 +2024,24 @@ def merge_account_rows(cards, rows) -> List[Dict[str, Any]]:
         merged.append(item)
 
     # 只在 TASKS 里、运行记录里还没出现过的账号：也要给一张卡，否则它的好友勾不了
+    added: List[Dict[str, Any]] = []
     for row in by_id.values():
-        item = viewmodel.build_account(row)
+        row_data = dict(row or {})
+        uid = str(row_data.get("unique_id") or "").strip()
+        if uid and not row_data.get("proxy"):
+            acct_proxy = _account_proxy_or_none(uid)
+            if acct_proxy:
+                row_data["proxy"] = acct_proxy
+        item = viewmodel.build_account(row_data)
         for key in ("cookie_configured", "cookie_names", "cookie_message",
                     "fingerprint", "picker", "targets", "targets_text"):
             if key in row:
                 item[key] = row[key]
         item["has_login_row"] = True
+        added.append(item)
         merged.append(item)
+    if added:
+        viewmodel.hydrate_account_cards(added, cfg=cfg, proxy_state=proxy_state, streak=None)
     return merged
 
 
@@ -2074,6 +2132,7 @@ def start_friend_scan(*, unique_id: str = "", fingerprint: str = "",
             session = friend_scan.start_session(
                 login_profile_dir(unique_id),
                 fingerprint=str(fingerprint or "").strip(),
+                proxy=_account_proxy_or_none(unique_id),
                 timeout=limit,
                 owner=str(unique_id or ""),
             )
@@ -2163,19 +2222,53 @@ class _RevalidatingStaticFiles(StaticFiles):
         return response
 
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):  # pragma: no cover - 只在真正启动时跑
+    _log(f"webui 启动：host={config.webui_host()} port={config.port()} 日志={config.log_file()}")
+    yield
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="DouYinSparkFlow 仪表盘",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=_lifespan,
     )
     templates = _templates()
     app.mount("/static", _RevalidatingStaticFiles(directory=str(STATIC_DIR)), name="static")
 
-    @app.on_event("startup")
-    async def _startup() -> None:  # pragma: no cover - 只在真正启动时跑
-        _log(f"webui 启动：host={config.webui_host()} port={config.port()} 日志={config.log_file()}")
+    @app.middleware("http")
+    async def _security_headers_middleware(request: Request, call_next) -> Response:
+        nonce = secrets.token_urlsafe(16)
+        request.state.csp_nonce = nonce
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault(
+            "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+        )
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            (
+                "default-src 'self'; "
+                f"script-src 'self' 'nonce-{nonce}'; "
+                "style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; "
+                "font-src 'self'; "
+                "connect-src 'self'; "
+                "frame-ancestors 'none'; "
+                "base-uri 'self'; "
+                "form-action 'self'; "
+                "object-src 'none'"
+            ),
+        )
+        path = request.url.path
+        if not path.startswith("/static/") and path != "/healthz":
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
 
     # ------------------------------------------------------------ 页面
 
@@ -2992,14 +3085,19 @@ def create_app() -> FastAPI:
             return JSONResponse({"ok": False, "error": "未登录"}, status_code=401)
         if not _csrf_ok(request):
             return JSONResponse({"ok": False, "error": "跨站请求被拒绝"}, status_code=403)
+        if not uid:
+            return JSONResponse({"ok": False, "error": "缺少抖音号"}, status_code=400)
 
+        store.refresh_env()
         own = ""
         try:
             own = envfile.account_proxy(uid)
         except Exception:  # noqa: BLE001 - 账号被删了也照常返回"失败"而不是 500
             own = ""
         try:
-            global_proxy = str(get_config().get("proxyAddress") or "")
+            from utils.config import get_config  # 惰性导入：保持 webui.app import 纯净性
+
+            global_proxy = str((get_config() or {}).get("proxyAddress") or "").strip()
         except Exception:  # noqa: BLE001
             global_proxy = ""
         effective = own or global_proxy
@@ -3010,6 +3108,7 @@ def create_app() -> FastAPI:
         previous = accounts.get(uid) if isinstance(accounts.get(uid), dict) else {}
         changed = bool(previous.get("ip")) and previous.get("ip") != result.get("ip")
         at = iso(now())
+        at_text = store.fmt_stamp(at)
         accounts[uid] = {
             "ip": result.get("ip") or "",
             "at": at,
@@ -3021,7 +3120,7 @@ def create_app() -> FastAPI:
         proxy_mod.write_state(state)
 
         if result.get("ok"):
-            text = f"出口 {result.get('ip')}（{result.get('via')}）"
+            text = f"出口 {result.get('ip')}（{result.get('via')}，{at_text}）"
             if changed:
                 text += f"；和上次的 {previous.get('ip')} 不一样 —— 出口 IP 变了是掉登录的头号起因"
         else:
@@ -3035,6 +3134,7 @@ def create_app() -> FastAPI:
             "previous": str(previous.get("ip") or ""),
             "text": text,
             "at": at,
+            "at_text": at_text,
         }, status_code=200)
 
     @app.post("/ops/account/remove")
@@ -3160,13 +3260,29 @@ def create_app() -> FastAPI:
             reloaded = _reload_after_env_write()
         result["env_reloaded"] = reloaded
         changed = result.get("changed") or {}
+
+        def _masked_changed_text(key: str, value: Any) -> str:
+            text = "" if value is None else str(value)
+            field = settings.BY_KEY.get(key)
+            if field and field.masked:
+                return settings.masked_view(field, text) if text else "已清空"
+            return text
+
+        safe_changed = {
+            key: _masked_changed_text(key, value)
+            for key, value in changed.items()
+        }
+        if isinstance(result.get("changed"), dict):
+            result = dict(result)
+            result["changed"] = safe_changed
+
         if as_html:
             if result.get("ok"):
                 if not changed:
                     return redirect_with(
                         request, path="/", anchor="config-panel", saved="运行配置没有变化，什么都没写"
                     )
-                pairs = "、".join(f"{key}={value}" for key, value in changed.items())
+                pairs = "、".join(f"{key}={value}" for key, value in safe_changed.items())
                 # ok=True 不变：文件确实写进去了（还备份了旧文件），失败的是"本进程
                 # 重新读进内存"这一步 —— 两者必须分开说，否则用户以为整个保存都失败了，
                 # 会去反复点保存。
@@ -3247,13 +3363,32 @@ def create_app() -> FastAPI:
         if store_mode not in (envfile.PASSWORD_MODE_PLAIN, envfile.PASSWORD_MODE_HASH):
             store_mode = envfile.PASSWORD_MODE_PLAIN
 
-        def fail(message: str) -> Response:
+        def fail(message: str, status: int = 400, headers: Optional[Dict[str, str]] = None) -> Response:
             if as_html:
                 return redirect_with(request, path="/", anchor="password-panel", error=message)
-            return JSONResponse({"ok": False, "error": message}, status_code=400)
+            return JSONResponse({"ok": False, "error": message}, status_code=status, headers=headers)
+
+        wait = _login_wait_left(request)
+        if wait > 0:
+            seconds = int(wait) + 1
+            return fail(
+                f"当前口令连续输错，请 {seconds} 秒后再试",
+                status=429,
+                headers={"Retry-After": str(seconds)},
+            )
+        global_wait = _login_global_wait_left()
+        if global_wait > 0:
+            seconds = int(global_wait) + 1
+            return fail(
+                f"最近一分钟口令输错的次数太多，请 {seconds} 秒后再试",
+                status=429,
+                headers={"Retry-After": str(seconds)},
+            )
 
         if not _check_password(current):
+            _note_login_fail(request)
             return fail("当前口令不正确")
+        _clear_login_fail(request)
         if fresh != confirm:
             return fail("两次输入的新口令不一样")
         problem = password.validate_new_password(fresh)

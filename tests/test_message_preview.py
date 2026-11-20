@@ -180,16 +180,18 @@ class ContractWithSenderTests(unittest.TestCase):
     def test_占位符与发送端一致(self) -> None:
         from core import msg_builder
 
-        source = open(
+        with open(
             os.path.join(ROOT, "core", "msg_builder.py"), encoding="utf-8"
-        ).read()
+        ) as fh:
+            source = fh.read()
         self.assertIn("[API]", source)
         self.assertEqual(msg_preview.API_TOKEN, "[API]")
 
     def test_模块本身不联网(self) -> None:
-        source = open(
+        with open(
             os.path.join(ROOT, "core", "msg_preview.py"), encoding="utf-8"
-        ).read()
+        ) as fh:
+            source = fh.read()
         for forbidden in ("requests", "httpx", "urllib", "hitokoto.render"):
             self.assertNotIn(forbidden, source)
 

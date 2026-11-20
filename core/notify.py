@@ -35,6 +35,7 @@ reload，但已经 import 的模块级 config 变量不会跟着变）。webhook
 最需要"改完立刻生效"的一项：地址写错了，用户改完就想点一下测试看通不通。
 """
 
+import ipaddress
 import json
 import os
 import socket
@@ -66,6 +67,7 @@ __all__ = [
     "panel_url",
     "post",
     "send_test",
+    "validate_url",
 ]
 
 # ---------------------------------------------------------------------------
@@ -234,6 +236,81 @@ def _verdict(code: Any, body: str, kind: str) -> Tuple[bool, str]:
     return True, "已送达"
 
 
+_BLOCKED_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+    "169.254.169.254",
+})
+
+
+def validate_url(url: Any) -> Tuple[bool, str]:
+    """Validate webhook URL scheme, syntax, and block cloud metadata / link-local SSRF."""
+    text = str(url or "").strip()
+    if not text:
+        return False, "通知地址为空"
+    if any(ch.isspace() or ord(ch) < 32 for ch in text):
+        return False, "通知地址里不能包含空白或控制字符"
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError:
+        return False, "通知地址格式不正确"
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return False, "通知地址只支持 http:// 或 https://"
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False, "通知地址里没有主机名"
+    try:
+        _ = parts.port
+    except ValueError:
+        return False, "通知地址里的端口无效"
+    if host in _BLOCKED_METADATA_HOSTS or host.endswith(".metadata.google.internal"):
+        return False, "通知地址不能指向云元数据服务"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (ip.is_link_local or ip.is_unspecified or str(ip) == "fd00:ec2::254"):
+        return False, "通知地址不能指向云元数据或链路本地地址"
+    return True, ""
+
+
+def _scrub_url(text: Any, url: Any = "") -> str:
+    """Redact webhook URL (and path/query tokens) from error messages."""
+    out = "" if text is None else str(text)
+    raw = str(url or "").strip()
+    if not out or not raw:
+        return out
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        host = (parts.hostname or "").strip()
+        port_val = parts.port
+        host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        port_str = f":{port_val}" if port_val else ""
+        masked = f"{parts.scheme}://{host_fmt or '***'}{port_str}/***" if parts.scheme else "***"
+    except ValueError:
+        parts = None
+        masked = "***"
+    out = out.replace(raw, masked)
+    if parts is not None:
+        if parts.query and len(parts.query) >= 4:
+            out = out.replace(parts.query, "***")
+        if parts.path and len(parts.path) >= 8:
+            out = out.replace(parts.path, "/***")
+    return out
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validate redirect targets before following them."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        ok, reason = validate_url(newurl)
+        if not ok:
+            raise urllib.error.URLError(f"重定向目标被拒绝：{reason}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def post(
     url: str,
     payload: Dict[str, Any],
@@ -243,6 +320,9 @@ def post(
     opener: Optional[Callable[..., Any]] = None,
 ) -> Tuple[bool, str]:
     """POST 一段 JSON。返回 (成功?, 人话说明)，**从不抛异常**。"""
+    ok_url, reason = validate_url(url)
+    if not ok_url:
+        return False, reason
     kind = kind or kind_of(url)
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
@@ -254,7 +334,7 @@ def post(
             "User-Agent": "douyin-spark-fusion",
         },
     )
-    call = opener or urllib.request.urlopen
+    call = opener or urllib.request.build_opener(_SafeRedirectHandler()).open
     try:
         with call(request, timeout=timeout) as response:
             body = (response.read(4000) or b"").decode("utf-8", "replace")
@@ -262,12 +342,12 @@ def post(
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
-            detail = (exc.read(400) or b"").decode("utf-8", "replace").strip()
+            detail = _scrub_url((exc.read(400) or b"").decode("utf-8", "replace").strip(), url)
         except Exception:  # noqa: BLE001 - 读不出响应体也不能改变结论
             detail = ""
         return False, f"HTTP {exc.code}" + (f"：{detail}" if detail else "")
     except Exception as exc:  # noqa: BLE001 - 网络问题一大堆类型，一律当"没发出去"
-        return False, f"{type(exc).__name__}: {exc}"
+        return False, _scrub_url(f"{type(exc).__name__}: {exc}", url)
     return _verdict(code, body, kind)
 
 
@@ -442,7 +522,8 @@ def notify_run(
         )
         ok, detail = post(cfg["url"], payload, cfg["timeout"], kind=kind)
     except Exception as exc:  # noqa: BLE001 - 通知永远不许把发送结论带偏
-        ok, detail = False, f"{type(exc).__name__}: {exc}"
+        ok, detail = False, _scrub_url(f"{type(exc).__name__}: {exc}", cfg["url"])
+    detail = _scrub_url(detail, cfg["url"])
     label = KIND_LABELS.get(kind, kind)
     if ok:
         return True, f"{label} {detail}"
@@ -480,7 +561,8 @@ def send_test(*, logger: Any = None, config_override: Optional[Dict[str, Any]] =
         )
         ok, detail = post(cfg["url"], payload, cfg["timeout"], kind=kind)
     except Exception as exc:  # noqa: BLE001
-        ok, detail = False, f"{type(exc).__name__}: {exc}"
+        ok, detail = False, _scrub_url(f"{type(exc).__name__}: {exc}", cfg["url"])
+    detail = _scrub_url(detail, cfg["url"])
     label = KIND_LABELS.get(kind, kind)
     if ok:
         return True, f"{label} 测试通知已送达"

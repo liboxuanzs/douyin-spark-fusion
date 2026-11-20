@@ -16,13 +16,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import tempfile
 from typing import Any, Dict, Optional
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 __all__ = [
     "normalize",
+    "problem",
     "mask",
     "describe",
+    "scrub_text",
     "source_text",
     "check",
     "read_state",
@@ -39,6 +43,23 @@ STATE_FILE = os.path.join("logs", "proxy_state.json")
 
 # 支持 socks5 是因为 cloakbrowser/playwright 都吃，跟着 .env 的既有写法走。
 _ALLOWED_SCHEMES = {"http", "https", "socks5", "socks5h", "socks4"}
+_CRED_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
+
+
+def _safe_port(parts) -> Optional[int]:
+    """Safely read parts.port; return None if port is missing or malformed."""
+    try:
+        return parts.port
+    except ValueError:
+        return None
+
+
+def _format_host_port(host: str, port: Optional[int]) -> str:
+    """Format host and optional port, bracketing bare IPv6 addresses."""
+    if not host:
+        return ""
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return f"{host_fmt}:{port}" if port else host_fmt
 
 
 def _split(text: str):
@@ -99,8 +120,10 @@ def mask(raw: Any) -> str:
         # 解析不了就**什么都不给**：宁可显示"***"，也不能把原文（可能带口令）漏出去
         return "***"
     host = parts.hostname or ""
-    port = parts.port
-    host_text = f"{host}:{port}" if port else host
+    if not host:
+        return "***"
+    port = _safe_port(parts)
+    host_text = _format_host_port(host, port)
     # 与面板表单（webui/store.py::mask_proxy）逐字一致：有口令就把口令换成 ***、
     # 用户名留着（那是账号，不是秘密）；**只有用户名**的那种形态整段遮掉 —— 出口
     # 口令经常就是这一串，露一半等于没遮。
@@ -121,9 +144,31 @@ def describe(raw: Any) -> str:
     parts = _split(text)
     if parts is None:
         return "出口地址写坏了"
-    host = parts.hostname or text
-    port = parts.port
-    return f"{host}:{port}" if port else host
+    host = parts.hostname or ""
+    if not host:
+        return "出口地址写坏了"
+    port = _safe_port(parts)
+    return _format_host_port(host, port)
+
+
+def scrub_text(raw_text: Any, raw_url: Any = "") -> str:
+    """Redact proxy URLs and passwords from error/log strings."""
+    text = "" if raw_text is None else str(raw_text)
+    if not text:
+        return ""
+    url = normalize(raw_url)
+    if url:
+        label = mask(url) or "***"
+        text = text.replace(url, label)
+        raw_str = str(raw_url or "").strip()
+        if raw_str and raw_str != url:
+            text = text.replace(raw_str, label)
+        parts = _split(url)
+        if parts is not None and parts.password:
+            for secret in {parts.password, unquote(parts.password)}:
+                if secret and len(secret) >= 3:
+                    text = text.replace(secret, "***")
+    return _CRED_URL_RE.sub(r"\1***@", text)
 
 
 def source_text(own: Any, global_proxy: Any) -> str:
@@ -156,9 +201,7 @@ def check(raw: Any = "", *, fetcher: Optional[Any] = None, timeout: float = 8.0)
     try:
         response = fetcher(CHECK_URL, proxies, timeout)
     except Exception as exc:  # noqa: BLE001 - 网络异常种类太多，统一归一
-        text = str(exc)
-        if url:
-            text = text.replace(url, label)
+        text = scrub_text(str(exc), url or raw)
         return {"ok": False, "ip": "", "via": label, "error": f"连不上：{text}"}
     status = getattr(response, "status_code", 0)
     if status and status >= 400:
@@ -182,12 +225,14 @@ def check(raw: Any = "", *, fetcher: Optional[Any] = None, timeout: float = 8.0)
 def _state_path(path: Optional[str] = None) -> str:
     if path:
         return path
+    env_path = (os.getenv("PROXY_STATE_FILE") or "").strip()
+    target = env_path or STATE_FILE
     try:
         from utils.config import resolve_path
 
-        return resolve_path(STATE_FILE)
+        return resolve_path(target)
     except Exception:  # noqa: BLE001 - 读不到配置也不能让自检崩
-        return STATE_FILE
+        return target
 
 
 def read_state(path: Optional[str] = None) -> Dict[str, Any]:
@@ -202,16 +247,25 @@ def read_state(path: Optional[str] = None) -> Dict[str, Any]:
 
 def write_state(state: Dict[str, Any], path: Optional[str] = None) -> bool:
     target = _state_path(path)
+    tmp = ""
     try:
         folder = os.path.dirname(target)
         if folder and not os.path.isdir(folder):
             os.makedirs(folder, exist_ok=True)
-        tmp = target + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
+        fd, tmp = tempfile.mkstemp(
+            dir=folder or ".", prefix=".proxy-state-", suffix=".tmp"
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(state, handle, ensure_ascii=False, indent=2, sort_keys=True)
         os.replace(tmp, target)
+        tmp = ""
         return True
     except OSError:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         return False
 
 

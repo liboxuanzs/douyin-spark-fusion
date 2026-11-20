@@ -23,9 +23,11 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import secrets
 import threading
-from typing import Optional, Set
+import time
+from typing import Dict, Optional
 
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
@@ -39,7 +41,8 @@ SESSION_SALT = "dsf-webui-session-v1"
 #: 黑名单上限：面板只有一个人用，8 小时内的登出次数远达不到这个量级。
 _REVOKED_MAX = 256
 
-_REVOKED: Set[str] = set()
+# 保序字典：digest -> revoked monotonic timestamp，按插入先后 FIFO 淘汰
+_REVOKED: Dict[str, float] = {}
 _REVOKED_LOCK = threading.Lock()
 
 
@@ -53,14 +56,21 @@ def revoke_token(token: Optional[str]) -> bool:
     if not token:
         return False
     digest = _token_id(token)
+    now_ts = time.monotonic()
+    try:
+        max_age = float(config.session_max_age())
+    except Exception:
+        max_age = float(config.DEFAULT_SESSION_MAX_AGE)
     with _REVOKED_LOCK:
-        _REVOKED.add(digest)
-        overflow = len(_REVOKED) - _REVOKED_MAX
-        if overflow > 0:
-            # 集合无序，丢哪几条都行：被丢掉的只是"更早登出的 token"，
-            # 它们本来也快过期了。
-            for old in list(_REVOKED)[:overflow]:
-                _REVOKED.discard(old)
+        # 先清掉已经过期的旧摘要（兼容旧写法手动塞进 set 的场景虽然不会发生，这里按 dict 清理）
+        expired = [k for k, ts in _REVOKED.items() if isinstance(ts, (int, float)) and now_ts - ts > max_age]
+        for k in expired:
+            _REVOKED.pop(k, None)
+        _REVOKED.pop(digest, None)
+        _REVOKED[digest] = now_ts
+        while len(_REVOKED) > _REVOKED_MAX:
+            oldest = next(iter(_REVOKED))
+            _REVOKED.pop(oldest, None)
     return True
 
 
@@ -111,7 +121,10 @@ def read_token(token: Optional[str]) -> Optional[str]:
         return None
     if not isinstance(payload, dict):
         return None
-    if str(payload.get("p") or "") != config.credential_fingerprint():
+    if not hmac.compare_digest(
+        str(payload.get("p") or "").encode("utf-8"),
+        str(config.credential_fingerprint() or "").encode("utf-8"),
+    ):
         # 口令在别处被改过（面板里改的、或者直接编辑 .env 后重启）：旧会话作废。
         return None
     return str(payload.get("u") or "admin")

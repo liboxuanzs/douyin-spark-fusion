@@ -15,35 +15,47 @@ def build_message_with_openai() -> str:
     """
     通过 OpenAI 接口生成续火花消息，内容丰富，不超过20字
     """
-    from openai import OpenAI
-
     import os
 
     config = get_config()
-    openai_config = config.get("openai", {})
+    fallback = str(config.get("messageTemplate") or "续火花").strip() or "续火花"
+    openai_config = config.get("openai") or {}
+    if not isinstance(openai_config, dict):
+        openai_config = {}
     api_key = os.getenv("OPENAI_API_KEY", openai_config.get("api_key", ""))
     model = openai_config.get("model", "MiniMax-M2.7")
+    base_url = (os.getenv("OPENAI_BASE_URL") or openai_config.get("base_url") or "").strip() or None
 
     if not api_key:
-        return get_config().get("messageTemplate", "续火花")
+        return fallback
 
-    client = OpenAI(api_key=api_key)
+    try:
+        from openai import OpenAI
 
-    response = client.chat.completions.create(
-        model=model,
-        messages=[
-            {
-                "role": "system",
-                "content": "你是一个擅长写续火花消息的助手。用户需要你生成一段不超过20字的续火花消息，内容要温馨、有趣、适合发给聊天对象。请直接输出消息内容，不要加引号或其他修饰。",
-            },
-            {"role": "user", "content": "生成一段续火花消息，直接输出内容不要思考过程"},
-        ],
-        extra_body={"reasoning_split": True},
-    )
-
-    print(response)
-
-    return response.choices[0].message.content.strip()
+        client_kwargs = {"api_key": api_key, "timeout": 15.0}
+        if base_url:
+            client_kwargs["base_url"] = base_url
+        client = OpenAI(**client_kwargs)
+        response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "你是一个擅长写续火花消息的助手。用户需要你生成一段不超过20字的续火花消息，内容要温馨、有趣、适合发给聊天对象。请直接输出消息内容，不要加引号或其他修饰。",
+                },
+                {"role": "user", "content": "生成一段续火花消息，直接输出内容不要思考过程"},
+            ],
+            extra_body={"reasoning_split": True},
+        )
+        logger.debug("[消息] OpenAI 响应：%r", response)
+        choices = getattr(response, "choices", None) or []
+        message = getattr(choices[0], "message", None) if choices else None
+        content = getattr(message, "content", None)
+        text = content.strip() if isinstance(content, str) else ""
+        return text or fallback
+    except Exception as exc:  # noqa: BLE001 - 生成失败退回模板，不拖垮发送
+        logger.warning(f"[消息] OpenAI 生成消息失败（{type(exc).__name__}: {exc}），回落默认模板")
+        return fallback
 
 
 def render_message(template: str) -> str:

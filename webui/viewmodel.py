@@ -68,6 +68,7 @@ __all__ = [
     "prune_view",
     "entry_bucket",
     "human_left",
+    "hydrate_account_cards",
     "message_lines",
     "overview_payload",
     "percent",
@@ -920,10 +921,14 @@ def _attach_proxy(cards: List[Dict[str, Any]], cfg: Any, state: Any) -> Dict[str
         record = proxy_mod.state_for(card.get("unique_id"), state)
         ip = _text(record.get("ip"))
         at = _text(record.get("at"))
+        at_text = store.fmt_stamp(at) if at else ""
         card["proxy_check_ip"] = ip
-        card["proxy_check_text"] = (
-            f"上次自检 {ip}（{at}）" if ip else "还没自检过：点「自检」看这个出口现在是什么 IP"
-        )
+        if ip:
+            card["proxy_check_text"] = (
+                f"上次自检 {ip}（{at_text}）" if at_text else f"上次自检 {ip}"
+            )
+        else:
+            card["proxy_check_text"] = "还没自检过：点「自检」看这个出口现在是什么 IP"
         if card.get("orphan") or not card.get("enabled", True):
             # 停用/孤儿账号不会真的发出去，不参与"共用出口"的判断。
             continue
@@ -972,6 +977,32 @@ def _attach_streak(cards: Sequence[Dict[str, Any]], data: Optional[Dict[str, Any
             "text": _text(info.get("text")),
         }
     return list(cards)
+
+
+def _attach_message_preview(cards: Sequence[Dict[str, Any]], cfg: Any) -> None:
+    """Attach offline message preview and source label onto each account card."""
+    global_template = _text(_get(cfg, "message_template"))
+    for card in cards:
+        own = _text(card.get("message"))
+        card["message_preview"] = msg_preview.preview(own or global_template)
+        card["message_preview_source"] = (
+            "这个账号单独配置" if card.get("has_message") else "全局模板"
+        )
+
+
+def hydrate_account_cards(
+    cards: List[Dict[str, Any]],
+    *,
+    cfg: Any = None,
+    proxy_state: Any = None,
+    streak: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Attach streak, proxy metadata, and message previews onto built account cards."""
+    streak_view = streak if isinstance(streak, dict) else {}
+    _attach_streak(cards, streak_view)
+    proxy_shared = _attach_proxy(cards, cfg, proxy_state if isinstance(proxy_state, dict) else {})
+    _attach_message_preview(cards, cfg)
+    return proxy_shared
 
 
 # ---------------------------------------------------------------- 汇总
@@ -1652,17 +1683,9 @@ def build(
 
     cards = account_cards(accounts, selected, records=records, per_account=per_account)
     streak_view = streak if isinstance(streak, dict) else {}
-    cards = _attach_streak(cards, streak_view)
-    proxy_shared = _attach_proxy(cards, cfg, proxy_state if isinstance(proxy_state, dict) else {})
-    # 发送内容预览（issue #17）：每个好友真正会收到什么。没单独配内容的账号走全局模板，
-    # 所以预览必须按「这个账号这一轮用哪份模板」来算，而不是一律显示全局那一份。
-    global_template = _text(_get(cfg, "message_template"))
-    for card in cards:
-        own = _text(card.get("message"))
-        card["message_preview"] = msg_preview.preview(own or global_template)
-        card["message_preview_source"] = (
-            "这个账号单独配置" if card.get("has_message") else "全局模板"
-        )
+    proxy_shared = hydrate_account_cards(
+        cards, cfg=cfg, proxy_state=proxy_state, streak=streak_view
+    )
     finished = _text(_get(selected, "finished_at"))
     summary = summarize(cards, last_at=store.fmt_stamp(finished) if finished else "")
     # 这一版的数字来自哪一轮、那一轮是真发还是试运行 —— 直接写在 KPI 旁边，

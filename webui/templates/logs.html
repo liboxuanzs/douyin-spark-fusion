@@ -83,7 +83,7 @@
   {% endif %}
 </section>
 
-<script>
+<script{% if csp_nonce %} nonce="{{ csp_nonce }}"{% endif %}>
   (() => {
     const codeEl = document.getElementById("logs-code");
     const emptyEl = document.getElementById("logs-empty");

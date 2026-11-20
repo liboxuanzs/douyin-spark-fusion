@@ -22,6 +22,8 @@ import json
 import re
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
+from core import notify as notify_mod
+from core import proxy as proxy_mod
 from core import schedule as schedule_mod
 
 from webui import envfile, store
@@ -463,21 +465,24 @@ def parse(item: Setting, raw: Any) -> Tuple[bool, str, str]:
         # 用 envfile 里那道同款守卫：`\s` 是 Unicode 空白，tab / NBSP / 全角空格
         # 后面跟 # 一样会被 dotenv 当注释，只查半角空格是漏的。
         return False, "", f"{item.label}里不能出现 “ #” —— .env 会把 # 后面当成注释，值会被悄悄截断"
-    if item.key == "PROXY_ADDRESS" and "***" in text:
-        return False, "", (
-            "代理地址里带着 *** —— 那是面板打码后的样子，不是真口令。"
-            "只改主机端口也请把 user:密码@ 一起写全"
-        )
+    if item.key == "PROXY_ADDRESS" and text:
+        if "***" in text:
+            return False, "", (
+                "代理地址里带着 *** —— 那是面板打码后的样子，不是真口令。"
+                "只改主机端口也请把 user:密码@ 一起写全"
+            )
+        reason = proxy_mod.problem(text)
+        if reason:
+            return False, "", reason
     if item.key == "NOTIFY_WEBHOOK_URL" and text:
         if "***" in text:
             return False, "", (
                 "通知地址里带着 *** —— 那是面板打码后的样子，不是真地址。"
                 "改主机或路径也请把整条地址写全"
             )
-        if not text.lower().startswith(("http://", "https://")):
-            return False, "", "通知地址要以 http:// 或 https:// 开头"
-        if any(char.isspace() for char in text):
-            return False, "", "通知地址里不能有空格（路径里带空格的请先做 URL 编码）"
+        ok_url, reason = notify_mod.validate_url(text)
+        if not ok_url:
+            return False, "", reason
     if item.key == "WEBUI_TZ" and not _timezone_ok(text):
         return False, "", f"显示时区 {text!r} 不是有效的 IANA 时区名（例：Asia/Shanghai / UTC）"
     return True, text, ""

@@ -16,7 +16,7 @@
     <link rel="icon" href="data:,">
     {# 主题：<html data-theme="dark"> 是静态默认，而恢复存过的浅色要等 app.js 的 defer ——
        浅色用户每次打开都会先闪一帧深色。和下面皮肤那段同一套做法：同步执行，只改属性。 #}
-    <script>
+    <script{% if csp_nonce %} nonce="{{ csp_nonce }}"{% endif %}>
       (function () {
         try {
           if (localStorage.getItem("sparkflow-theme") === "light") {
@@ -30,7 +30,7 @@
     <link rel="stylesheet" href="/static/app.css?v={{ asset_version() }}" id="app-stylesheet">
     {# 皮肤：aurora（极光棱镜，默认）用 app-aurora.css，classic（扁平控制台）用 app.css，两者互斥加载。
        这段必须同步执行（放在样式表之后、<body> 之前），否则会先画一帧默认皮肤再换 = 闪一下。 #}
-    <script>
+    <script{% if csp_nonce %} nonce="{{ csp_nonce }}"{% endif %}>
       (function () {
         var link = document.getElementById("app-stylesheet");
         var classic = link.getAttribute("href");
@@ -53,7 +53,7 @@
        或只解析 @view-transition 却不真正播放的 Chromium 分支）时不会带
        viewTransition，入场类留下来，由 CSS 播 280ms 兜底入场。
        这样就不依赖 CSS.supports 或 CSSOM 解析这种会误判的能力检测。 #}
-    <script>
+    <script{% if csp_nonce %} nonce="{{ csp_nonce }}"{% endif %}>
       (function () {
         try {
           if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {

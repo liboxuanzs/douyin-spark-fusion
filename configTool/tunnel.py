@@ -108,14 +108,20 @@ def build_forward_url(tunnel: str, user: str = "", password: str = "") -> str:
 
     # 补默认端口：gost 自己不会兜 ws/wss 的端口，缺了就是"拨号失败"（见 docstring）
     parts = urllib.parse.urlsplit(url)
-    if parts.port is None:
+    try:
+        explicit_port = parts.port
+    except ValueError as exc:
+        raise ValueError("隧道端口无效") from exc
+    if explicit_port is None:
         cred = ""
         if parts.username:
             cred = urllib.parse.quote(parts.username, safe="")
             if parts.password:
                 cred += ":" + urllib.parse.quote(parts.password, safe="")
             cred += "@"
-        netloc = "%s%s:%s" % (cred, parts.hostname or "", "80" if parts.scheme == "ws" else "443")
+        host = parts.hostname or ""
+        host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        netloc = "%s%s:%s" % (cred, host_fmt, "80" if parts.scheme == "ws" else "443")
         url = urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, ""))
 
     if "path=" not in url:
@@ -132,14 +138,21 @@ def mask_credentials(url: str) -> str:
     try:
         parts = urllib.parse.urlsplit(url)
     except Exception:
-        return url
+        return "***"
     if not parts.password:
         return url
     user = urllib.parse.quote(parts.username or "")
     host = parts.hostname or ""
-    netloc = f"{user}:***@{host}"
-    if parts.port:
-        netloc += f":{parts.port}"
+    if not host:
+        return "***"
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    netloc = f"{user}:***@{host_fmt}"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port:
+        netloc += f":{port}"
     return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, ""))
 
 

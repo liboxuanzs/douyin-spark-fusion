@@ -35,6 +35,8 @@ DIGEST_BYTES = 32
 #: 面板里设口令时的长度口径（``webui/app.py`` 的 ``/ops/password`` 用）。
 MIN_LENGTH = 8
 MAX_LENGTH = 128
+#: 登录 / 验证时允许的候选口令上限，避免恶意超长口令触发高轮次 PBKDF2 DoS。
+MAX_VERIFY_LENGTH = 1024
 
 
 class PasswordError(ValueError):
@@ -116,7 +118,7 @@ def verify_hash(password: str, encoded: str) -> bool:
     轮数从哈希串里读（见 ``hash_password`` / ``parse_hash``），
     用 ``hmac.compare_digest`` 做定长比较，避免时序侧信道。
     """
-    if not password or not encoded:
+    if not isinstance(password, str) or not password or len(password) > MAX_VERIFY_LENGTH or not encoded:
         return False
     parsed = parse_hash(encoded)
     if parsed is None:
@@ -133,7 +135,13 @@ def verify_hash(password: str, encoded: str) -> bool:
 
 def verify_plain(password: str, plain: str) -> bool:
     """明文口令比对（同样用定长比较）。"""
-    if not password or not plain:
+    if (
+        not isinstance(password, str)
+        or not isinstance(plain, str)
+        or not password
+        or not plain
+        or len(password) > MAX_VERIFY_LENGTH
+    ):
         return False
     try:
         return hmac.compare_digest(_password_bytes(password), _password_bytes(plain))

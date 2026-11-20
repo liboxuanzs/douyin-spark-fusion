@@ -45,6 +45,7 @@ FRIEND_MISSING = "不存在的验收好友"
 
 # 会被每个用例清空的环境变量（清空后再按需设置，保证用例之间互不干扰）
 ENV_KEYS = (
+    "ENV_FILE",
     "WEBUI_HOST",
     "WEBUI_PORT",
     "WEBUI_PASSWORD",
@@ -57,6 +58,10 @@ ENV_KEYS = (
     "RUN_LEDGER_FILE",
     "RATE_LIMIT_FILE",
     "RUN_LOCK_FILE",
+    "PROXY_STATE_FILE",
+    "SCHEDULE_STATE_FILE",
+    "DOCTOR_STATE_FILE",
+    "MAINTENANCE_STATE_FILE",
     "TASKS",
     "TASK_SCHEDULE_TIMES",
     "WEBUI_TASK_SCHEDULE",
@@ -86,12 +91,19 @@ class WebUITestCase(unittest.TestCase):
         self.lock_file = self.tmp / "run.lock"
         self.log_file = self.tmp / "app.log"
 
+        os.environ["ENV_FILE"] = str(self.tmp / ".env")
         os.environ["RUN_LEDGER_FILE"] = str(self.ledger)
         os.environ["RATE_LIMIT_FILE"] = str(self.rate_file)
         os.environ["RUN_LOCK_FILE"] = str(self.lock_file)
         os.environ["OPS_LOG_FILE"] = str(self.log_file)
         os.environ["WEBUI_LOG_FILE"] = str(self.log_file)
+        os.environ["PROXY_STATE_FILE"] = str(self.tmp / "proxy_state.json")
+        os.environ["SCHEDULE_STATE_FILE"] = str(self.tmp / "schedule_state.json")
+        os.environ["DOCTOR_STATE_FILE"] = str(self.tmp / "doctor_state.json")
+        os.environ["MAINTENANCE_STATE_FILE"] = str(self.tmp / "maintenance_state.json")
         os.environ["TASK_SCHEDULE_TIMES"] = "09:00,21:30"
+        store._ENV_REFRESH_KEY = None
+        self.addCleanup(setattr, store, "_ENV_REFRESH_KEY", None)
 
         # utils.config 是模块级快照，这里直接注入，避免依赖真实 .env / COOKIES_* 解码
         self.utils_config = self._load_utils_config()

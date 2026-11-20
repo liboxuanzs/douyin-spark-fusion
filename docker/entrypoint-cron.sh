@@ -30,22 +30,28 @@ CRON_TICK_MINUTES="${CRON_TICK_MINUTES:-}"
 # 默认 022 就是 0644 —— 容器里任何用户/进程都能读到。先按 0600 建出来再写。
 python - <<'PY'
 import os
+import re
 import shlex
 from dotenv import dotenv_values
 
 config_env_path = "/app/.env"
-file_vars = {k: v for k, v in dotenv_values(config_env_path).items() if v is not None}
+file_vars = {k: v for k, v in dotenv_values(config_env_path, interpolate=False).items() if v is not None}
 merged_vars = dict(os.environ)
 merged_vars.update(file_vars)
+
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 fd = os.open('/etc/douyin-spark-flow.env', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, 'w', encoding='utf-8') as f:
     for key, value in merged_vars.items():
+        if not _ENV_KEY_RE.match(key):
+            continue
         f.write(f'export {key}={shlex.quote(value)}\n')
 os.chmod('/etc/douyin-spark-flow.env', 0o600)   # 老文件已存在时 O_CREAT 不改权限
 
+tz = re.sub(r"[\r\n]+", "", str(file_vars.get('TZ', os.environ.get('TZ', 'UTC')) or '')).strip() or 'UTC'
 with open('/tmp/douyin-spark-flow.tz', 'w', encoding='utf-8') as f:
-    f.write(file_vars.get('TZ', os.environ.get('TZ', 'UTC')))
+    f.write(tz)
 PY
 
 # 这里以前还会写一个 /tmp/douyin-spark-flow.cron（内容 = CRON_SCHEDULE），
@@ -62,9 +68,10 @@ CRON_MINUTE="0"
 CRON_SECOND="0"
 LEGACY_ONCE_A_DAY=""
 LEGACY_RAW="$(python - <<'PY'
+import re
 from dotenv import dotenv_values
 
-values = dotenv_values('/app/.env')
+values = dotenv_values('/app/.env', interpolate=False)
 
 
 def plain(key, default):
@@ -72,7 +79,7 @@ def plain(key, default):
     raw = values.get(key)
     if raw is None:
         return default
-    text = str(raw).strip()
+    text = re.sub(r"[\r\n]+", "", str(raw)).strip()
     return text or default
 
 
@@ -89,14 +96,19 @@ if [[ -n "$LEGACY_RAW" ]]; then
 fi
 
 CRON_SECOND="$(python - <<'PY'
+import re
 from dotenv import dotenv_values
 
-raw = dotenv_values('/app/.env').get('CRON_SECOND', '0')
-print(str(raw).strip() if raw is not None and str(raw).strip() else '0')
+raw = dotenv_values('/app/.env', interpolate=False).get('CRON_SECOND', '0')
+text = re.sub(r"[\r\n]+", "", str(raw or "")).strip()
+print(text or '0')
 PY
 )"
 
 TZ="$(cat /tmp/douyin-spark-flow.tz)"
+TZ="${TZ//$'\r'/}"
+TZ="${TZ//$'\n'/}"
+TZ="${TZ:-UTC}"
 export TZ
 
 # CRON_TICK_MINUTES 与 CRON_HOUR/MINUTE/SECOND 一样，允许写在挂载进来的 .env 里
@@ -104,14 +116,24 @@ export TZ
 # 一类问题 —— 这个 .env 本来就是这几个 CRON_* 键的家。
 if [[ -z "$CRON_TICK_MINUTES" ]]; then
   CRON_TICK_MINUTES="$(python - <<'PY'
+import re
 from dotenv import dotenv_values
 
-raw = dotenv_values('/app/.env').get('CRON_TICK_MINUTES', '')
-print(str(raw).strip() if raw is not None else '')
+raw = dotenv_values('/app/.env', interpolate=False).get('CRON_TICK_MINUTES', '')
+print(re.sub(r"[\r\n]+", "", str(raw or "")).strip())
 PY
 )"
 fi
 CRON_TICK_MINUTES="${CRON_TICK_MINUTES:-5}"
+if [[ "${CRON_TICK_MINUTES}" =~ [$'\r\n'] ]]; then
+  echo "[docker] CRON_TICK_MINUTES 包含换行符，回落到 5" >&2
+  CRON_TICK_MINUTES=5
+fi
+
+if [[ "${CRON_SCHEDULE:-}" == *$'\n'* || "${CRON_SCHEDULE:-}" == *$'\r'* ]]; then
+  echo "[docker] 警告：CRON_SCHEDULE 包含换行符，已拒绝并改回默认定时周期" >&2
+  CRON_SCHEDULE=""
+fi
 
 if [[ -n "${CRON_SCHEDULE:-}" ]]; then
   # 显式给了完整 cron 表达式 → 一字不改照用（老用户的自定义写法）
