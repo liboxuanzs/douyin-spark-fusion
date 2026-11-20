@@ -64,6 +64,19 @@ class EnvFilePrecedenceTests(unittest.TestCase):
 
         from utils import config as utils_config
 
+        keys = ("MESSAGE_TEMPLATE", "LOG_LEVEL", "DRY_RUN", "RUN_MODE", "RUN_SOURCE")
+        saved = {k: os.environ.get(k) for k in keys}
+        for k in keys:
+            os.environ.pop(k, None)
+
+        def _restore() -> None:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        self.addCleanup(_restore)
         self.config_mod = utils_config
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

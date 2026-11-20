@@ -66,6 +66,7 @@ ENV_KEYS = (
     "TASK_SCHEDULE_TIMES",
     "WEBUI_TASK_SCHEDULE",
     "DRY_RUN",
+    "LOG_LEVEL",
 )
 
 

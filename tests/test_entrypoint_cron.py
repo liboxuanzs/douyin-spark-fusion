@@ -158,7 +158,16 @@ class EntrypointCronTests(unittest.TestCase):
             src = handle.read()
         self.assertIn("interpolate=False", src)
         self.assertIn("_ENV_KEY_RE", src)
-        self.assertIn('.replace("\\r", "").replace("\\n", "")', src)
+        self.assertIn(r're.sub(r"[\r\n]+", "",', src)
+
+    def test_cron_schedule_newline_is_rejected(self):
+        out, task = self._run(
+            "TZ=Asia/Shanghai\n",
+            CRON_SCHEDULE="0 9 * * *\n* * * * * echo pwn",
+        )
+        self.assertIn("换行符", out)
+        self.assertTrue(task.startswith(f"*/{core_schedule.TICK_MINUTES} "), task)
+        self.assertNotIn("echo pwn", task)
 
 
 if __name__ == "__main__":
