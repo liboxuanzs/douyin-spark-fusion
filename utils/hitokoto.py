@@ -9,6 +9,12 @@ logger = setup_logger("hitokoto")
 
 hitokotoApi = "https://v1.hitokoto.cn/"
 
+# 一言的正文/来源/作者里真出现过零宽字符（2026-11-29：`樱花庄的宠物女孩\u200b`）。
+# 它们肉眼看不见，却会让"输入读回"的精确比对永远不成立 —— 编辑器存不住零宽字符，
+# 读回时把它丢掉，于是"我打的字"与"编辑器里的字"差一个不可见字符，发送端只能拒发。
+# 在源头删掉：比在发送链路里逐处补救便宜，也不会把不可见字符真的发给好友。
+ZERO_WIDTH_RE = re.compile("[\u200b\u200c\u200d\u2060\ufeff]")
+
 allHitokotoTypes = {
     "动画": "a",
     "漫画": "b",
@@ -62,8 +68,9 @@ def request_hitokoto():
             # "None —— 未知来源 (未知作者)" 这种东西。
             logger.warning("[一言] 接口没返回正文，按取不到处理")
             return ""
-        theFrom = re.sub(r"\s+", " ", theFrom).strip()
-        theFromWho = re.sub(r"\s+", " ", theFromWho).strip()
+        theFrom = re.sub(r"\s+", " ", ZERO_WIDTH_RE.sub("", theFrom)).strip()
+        theFromWho = re.sub(r"\s+", " ", ZERO_WIDTH_RE.sub("", theFromWho)).strip()
+        quote = ZERO_WIDTH_RE.sub("", quote)
         return f"{quote} —— {theFrom} ({theFromWho})"
     except Exception as exc:
         # ★ 绝不能返回一句「看起来像正文」的字符串：调用方

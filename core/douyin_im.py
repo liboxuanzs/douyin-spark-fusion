@@ -91,6 +91,25 @@ def _strip_invisible(line: str) -> str:
     return text.strip()
 
 
+def strip_invisible(text: str) -> str:
+    """只删零宽/不可见填充字符，**不动换行与其它空白**。
+
+    与 `_strip_invisible` 的分工：那个是"取一行、顺手 trim"，这个是"整段正文清洗"。
+    发送前用它把正文里夹带的零宽字符去掉，让"要打的字"与"编辑器读回的字"从源头
+    就是同一串。
+
+    ★ 2026-11-29 真机事故（🌈LBX🌈 20:20 那轮）：一言的来源字段里带了一个 `\u200b`
+      （`樱花庄的宠物女孩\u200b`）。编辑器存不住零宽字符，读回时把它丢了；而 Python
+      侧的比对拿原文比 → **完全正确**的输入被判成"没落地"，连退两次后整轮降级成
+      `jsreplace`，剩下两个目标跟着一起拒发（3 个目标只发出去 1 个）。清洗正文
+      （本函数）+ 比对两侧同时归一（`_same_text`）才是这件事的正解，缺一不可。
+    """
+    out = str(text or "")
+    for ch in ZERO_WIDTH_CHARS:
+        out = out.replace(ch, "")
+    return out
+
+
 def line_list(text):
     """把一段文本切成"非空行"（删掉零宽字符与两侧空白，空行丢掉）。"""
     return [line for line in (_strip_invisible(part)
@@ -99,8 +118,12 @@ def line_list(text):
 
 
 def _norm_all(s):
-    """把所有空白折叠掉（判"是不是同一段文字"用，容忍排版差异）。"""
-    return "".join(str(s).split())
+    """把所有空白折叠掉（判"是不是同一段文字"用，容忍排版差异）。
+
+    ★ 零宽字符要**先删**：它们 `isspace()` 为假、`str.split()` 删不掉，留着会让
+      "内容完全相同、只差一个不可见填充"的两串被判成不同（见 `strip_invisible`）。
+    """
+    return "".join(strip_invisible(s).split())
 
 
 def _same_text(got, want_lines):
@@ -112,11 +135,14 @@ def _same_text(got, want_lines):
     ★ 为什么留一档"整体折叠"：这套编辑器（字节 EditorKit）的换行在不同版本里渲染成
       `<br>`/软换行/独立块，逐行比会在"换行表现不同"时误判 —— 那时至少要确认
       "文字全在、没有叠字"。两档都不容忍字符差异（掉字、叠字、多字一律 False）。
+    ★ **两档都必须先删零宽字符**：编辑器存不住它们（`JS_EDITOR_TEXT` 读回时已经删了），
+      而期望文本里可能真的带着（一言的来源/作者字段就有过）。只归一读回一侧 = 一个
+      不可见字符就能把正确输入判成没落地，进而拒发（2026-11-29，见 `strip_invisible`）。
     """
     want = "\n".join(str(x) for x in want_lines)
 
     def norm_lines(s):
-        return [re.sub(r"[ \t\u3000]+", " ", x).strip()
+        return [re.sub(r"[ \t\u3000\xa0]+", " ", _strip_invisible(x)).strip()
                 for x in str(s).replace("\r\n", "\n").split("\n")]
 
     if norm_lines(got) == norm_lines(want):
@@ -3038,6 +3064,14 @@ class DouyinIM:
         """
         if not hit:
             raise ValueError("hit is None")
+        # ⓪-1 正文清洗：零宽/不可见字符（一言的来源、作者字段里真出现过）编辑器存不住，
+        #      读回时会被丢掉 —— 不清掉它们，"要打的字"与"读回的字"注定差一个不可见
+        #      字符，精确相等永远不成立（2026-11-29 两次拒发的直接原因）。
+        clean = strip_invisible(text)
+        if clean != text:
+            logger.debug(f"[SEND] 正文含 {len(text) - len(clean)} 个不可见字符（零宽等），"
+                         f"已删掉再输入  {len(text)} → {len(clean)} 字")
+            text = clean
         if not text:
             raise ValueError("没有可发送的内容（模板渲染后为空："
                              "可能是一言没取到，或模板只写了 [API] 占位符）")
@@ -3114,6 +3148,11 @@ class DouyinIM:
         #   抛异常），放到输入之后会让"输入失败"的那一轮以为编辑器还是干净的，
         #   下一个目标就可能把残留一起发出去。
         self._editor_dirty = True
+        # ★ 每个目标都重新从"可信输入"开始：`jsreplace` 是**已知不可靠**的兜底通道
+        #   （见 `_type_js_replace` 里的真机取证），上一个目标降级后的结论不能连坐
+        #   下一个目标 —— 2026-11-29 真机：第一个目标读回误判后缓存成 jsreplace，
+        #   剩下两个目标全走它、一个都没打进去，整轮 3 个目标漏了 2 个。
+        self._input_mode_cache = None
         mode = self._input_mode()
         if mode == "synth":
             self._type_synth(lines, dry)

@@ -3022,6 +3022,50 @@ class SameTextTests(unittest.TestCase):
         self.assertTrue(douyin_im._same_text("第一行\n第二行", lines))
         self.assertFalse(douyin_im._same_text("第一行", lines))
 
+    def test_zero_width_in_expectation_is_tolerated(self):
+        """期望里带零宽字符、读回里没有：仍算"打进去了"。
+
+        编辑器存不住零宽字符（`JS_EDITOR_TEXT` 读回时就删了），而期望文本可能真的
+        带着 —— 2026-11-29 真机：一言来源是 `樱花庄的宠物女孩\u200b`，完全正确的
+        输入被判成"没落地"，连退两次后整轮降级、另外两个目标跟着拒发。
+        """
+        want = ["[盖瑞]今日火花[加一]",
+                "—— [右边] 每日一言 [左边] ——",
+                "无聊的并不是时间。 —— 樱花庄的宠物女孩 (樱花庄的宠物女孩\u200b)"]
+        got = "\n".join(line.replace("\u200b", "") for line in want)
+        self.assertTrue(douyin_im._same_text(got, want))
+
+    def test_zero_width_in_readback_is_tolerated(self):
+        """读回里多出零宽字符（旧版本编辑器在软换行处塞）同样不算差异。"""
+        want = ["早上好", "今天也要加油"]
+        self.assertTrue(douyin_im._same_text("早上好\u200b\n今天也要加油\u200b", want))
+
+    def test_zero_width_does_not_hide_missing_text(self):
+        """只删不可见字符：真掉字仍判 False（别把"一致"放宽成"差不多"）。"""
+        self.assertFalse(douyin_im._same_text("早上好\u200b", ["早上好呀"]))
+
+
+class StripInvisibleTests(unittest.TestCase):
+    """正文清洗：零宽字符在源头删掉，换行与其余空白一个都不动。"""
+
+    def test_zero_width_is_removed(self):
+        self.assertEqual(
+            douyin_im.strip_invisible("a\u200bb\u200cc\u200dd\u2060e\ufeff"),
+            "abcde")
+
+    def test_newlines_and_spaces_survive(self):
+        src = "第一行\n  第二行\t\n"
+        self.assertEqual(douyin_im.strip_invisible(src), src)
+
+    def test_norm_all_ignores_zero_width(self):
+        self.assertEqual(douyin_im._norm_all("甲\u200b乙"), douyin_im._norm_all("甲乙"))
+
+    def test_type_and_send_cleans_text_and_resets_input_mode(self):
+        """钉在源头：正文清洗 + 每个目标重新从可信输入开始（不连坐降级）。"""
+        src = inspect.getsource(DouyinIM.type_and_send)
+        self.assertIn("strip_invisible(text)", src)
+        self.assertIn("self._input_mode_cache = None", src)
+
 
 class ReadbackRetryTests(unittest.TestCase):
     """读回要重试几拍：state 还没重渲染完时一次读回就判死 = 白拒一条。"""
