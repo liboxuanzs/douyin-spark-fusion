@@ -74,7 +74,9 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+APP_DIR="${APP_DIR%/}"
 [ -d "$APP_DIR" ] || die "目录不存在：$APP_DIR（首次部署用 deploy/install.sh）"
+APP_DIR="$(cd "$APP_DIR" && pwd -P)"
 git -C "$APP_DIR" rev-parse --git-dir >/dev/null 2>&1 \
   || die "$APP_DIR 不是 git 工作树（首次部署用 deploy/install.sh；或先在根上 git init/clone）"
 TOP="$(git -C "$APP_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
@@ -155,8 +157,8 @@ NEW_SHORT="$(git rev-parse --short "$NEW")"
 report_unpushed() {
   # 哪个 remote 指向 github 就拿哪个（/opt 上是 origin，/root/dsf 上叫 github），
   # 拿不到就闭嘴 —— 这里的唯一用途是提醒"服务器上还有提交没推到 github"，不是门禁。
-  gh_remote="$(git config --get-regexp '^remote\..*\.url$' 2>/dev/null \
-    | grep 'github\.com' | head -n 1 | sed -e 's/^remote\.//' -e 's/\.url[[:space:]].*$//')"
+  gh_remote="$( (git config --get-regexp '^remote\..*\.url$' 2>/dev/null || true) \
+    | (grep 'github\.com' || true) | head -n 1 | sed -e 's/^remote\.//' -e 's/\.url[[:space:]].*$//' )"
   [ -n "$gh_remote" ] || return 0
   gh_head="$(git symbolic-ref --quiet --short "refs/remotes/$gh_remote/HEAD" 2>/dev/null \
     || printf '%s/master' "$gh_remote")"
@@ -265,6 +267,10 @@ if [ "$units_changed" -eq 1 ] || [ "$logrotate_changed" -eq 1 ]; then
         chmod 644 /etc/logrotate.d/douyin-spark-fusion
       fi
       log "logrotate 规则已重装"
+      if command -v logrotate >/dev/null 2>&1; then
+        logrotate -d /etc/logrotate.d/douyin-spark-fusion >/dev/null 2>&1 \
+          || warn "logrotate -d 演练报错，请检查 /etc/logrotate.d/douyin-spark-fusion"
+      fi
     fi
     systemctl daemon-reload
     log "已 daemon-reload"
@@ -275,6 +281,7 @@ fi
 # 只有"面板进程真的会用到的东西"变了才重启：纯文档/测试/部署脚本的提交不该打断别人正在看的页面。
 needs_restart=0
 if [ "$units_changed" -eq 1 ]; then needs_restart=1; fi
+if has '^requirements\.txt$'; then needs_restart=1; fi
 if has '^(webui|core|utils|main\.py|run_configtool\.py|VERSION)(/|$)'; then needs_restart=1; fi
 
 healthz_port() {

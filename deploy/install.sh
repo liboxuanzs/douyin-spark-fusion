@@ -107,13 +107,33 @@ log "安装 Python 依赖"
 "$APP_DIR/.venv/bin/python" -m pip install --upgrade pip >/dev/null
 "$APP_DIR/.venv/bin/python" -m pip install -r "$APP_DIR/requirements.txt"
 
-# ---------------------------------------------------------------- 3. 浏览器
+# ---------------------------------------------------------------- 3. .env（先建再写浏览器路径与跑探针）
+if [ ! -f "$APP_DIR/.env" ]; then
+  log "生成 .env（从 .env.example）"
+  (umask 077 && cp "$APP_DIR/.env.example" "$APP_DIR/.env")
+  secret="$("$APP_DIR/.venv/bin/python" -c 'import secrets;print(secrets.token_urlsafe(32))')"
+  # 端口/密钥/监听地址给个能直接用的默认值；口令留空 → 绑 0.0.0.0 时程序会拒绝启动（故意的）
+  sed -i "s|^WEBUI_SESSION_SECRET=.*|WEBUI_SESSION_SECRET=$secret|" "$APP_DIR/.env"
+  sed -i "s|^WEBUI_HOST=.*|WEBUI_HOST=0.0.0.0|" "$APP_DIR/.env"
+  sed -i "s|^WEBUI_PORT=.*|WEBUI_PORT=8787|" "$APP_DIR/.env"
+  warn "请编辑 $APP_DIR/.env：填 TASKS / COOKIES_<unique_id> / WEBUI_PASSWORD 后再启动服务"
+else
+  log "已存在 .env，保持不动：$APP_DIR/.env"
+fi
+
+if [ -f "$APP_DIR/.env" ]; then
+  chmod 600 "$APP_DIR/.env" 2>/dev/null \
+    || warn "收紧 $APP_DIR/.env 权限失败，请手动执行：chmod 600 $APP_DIR/.env"
+fi
+
+# ---------------------------------------------------------------- 4. 浏览器
 if [ "${SKIP_BROWSER:-0}" != "1" ]; then
   if [ -x "$CLOAK_DIR/chrome" ]; then
     log "已存在 cloakbrowser 浏览器：$CLOAK_DIR/chrome"
   else
     log "尝试下载 cloakbrowser 浏览器（chromium-v$CLOAK_VER）"
     tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
     url="https://github.com/CloakHQ/CloakBrowser/releases/download/chromium-v${CLOAK_VER}/cloakbrowser-linux-x64.tar.gz"
     if curl -fL --connect-timeout 15 --max-time 900 -o "$tmp/cb.tar.gz" "$url" \
        && echo "$CLOAK_SHA  $tmp/cb.tar.gz" | sha256sum -c - >/dev/null 2>&1; then
@@ -131,22 +151,28 @@ if [ "${SKIP_BROWSER:-0}" != "1" ]; then
       warn "下载或校验失败（$url）"
     fi
     rm -rf "$tmp"
+    trap - EXIT
   fi
 
   # .env 里告诉程序浏览器在哪：优先 cloakbrowser，其次系统 Chrome + Playwright 回落
   ENV_FILE="$APP_DIR/.env"
   if [ -f "$ENV_FILE" ]; then
     if [ -x "$CLOAK_DIR/chrome" ]; then
-      grep -q '^CLOAKBROWSER_BINARY_PATH=' "$ENV_FILE" || \
+      if grep -q '^CLOAKBROWSER_BINARY_PATH=$' "$ENV_FILE"; then
+        sed -i "s|^CLOAKBROWSER_BINARY_PATH=$|CLOAKBROWSER_BINARY_PATH=$CLOAK_DIR/chrome|" "$ENV_FILE"
+      elif ! grep -q '^CLOAKBROWSER_BINARY_PATH=' "$ENV_FILE"; then
         echo "CLOAKBROWSER_BINARY_PATH=$CLOAK_DIR/chrome" >> "$ENV_FILE"
+      fi
     elif [ -x "$SYSTEM_CHROME" ]; then
       warn "没有 cloakbrowser 浏览器，回落到系统 Chrome：$SYSTEM_CHROME"
-      grep -q '^PLAYWRIGHT_CHROMIUM_EXECUTABLE=' "$ENV_FILE" || {
+      if grep -q '^PLAYWRIGHT_CHROMIUM_EXECUTABLE=$' "$ENV_FILE"; then
+        sed -i "s|^PLAYWRIGHT_CHROMIUM_EXECUTABLE=$|PLAYWRIGHT_CHROMIUM_EXECUTABLE=$SYSTEM_CHROME|" "$ENV_FILE"
+      elif ! grep -q '^PLAYWRIGHT_CHROMIUM_EXECUTABLE=' "$ENV_FILE"; then
         {
           echo "# 没有 cloakbrowser 浏览器时的回落（见 core/browser.py）"
           echo "PLAYWRIGHT_CHROMIUM_EXECUTABLE=$SYSTEM_CHROME"
         } >> "$ENV_FILE"
-      }
+      fi
     fi
   fi
 
@@ -156,30 +182,6 @@ if [ "${SKIP_BROWSER:-0}" != "1" ]; then
   else
     warn "浏览器探针失败 —— 先看上面的报错；也可以试 BROWSER_BACKEND=playwright 再跑一次"
   fi
-fi
-
-# ---------------------------------------------------------------- 4. .env
-if [ ! -f "$APP_DIR/.env" ]; then
-  log "生成 .env（从 .env.example）"
-  cp "$APP_DIR/.env.example" "$APP_DIR/.env"
-  secret="$("$APP_DIR/.venv/bin/python" -c 'import secrets;print(secrets.token_urlsafe(32))')"
-  # 端口/密钥/监听地址给个能直接用的默认值；口令留空 → 绑 0.0.0.0 时程序会拒绝启动（故意的）
-  sed -i "s|^WEBUI_SESSION_SECRET=.*|WEBUI_SESSION_SECRET=$secret|" "$APP_DIR/.env"
-  sed -i "s|^WEBUI_HOST=.*|WEBUI_HOST=0.0.0.0|" "$APP_DIR/.env"
-  sed -i "s|^WEBUI_PORT=.*|WEBUI_PORT=8787|" "$APP_DIR/.env"
-  warn "请编辑 $APP_DIR/.env：填 TASKS / COOKIES_<unique_id> / WEBUI_PASSWORD 后再启动服务"
-else
-  log "已存在 .env，保持不动：$APP_DIR/.env"
-fi
-
-# .env 里装着 COOKIES_<unique_id>（就是抖音 sessionid，等于账号本身），必须 600。
-# 这一句以前只写在上面「新装」分支里，而 .env.example 教的是先 `cp .env.example .env`
-# 再跑脚本 —— cp 出来的源文件是 644，于是走 else 分支、.env 永远是 644：同机任何用户
-# 都能把 sessionid 读走，它还会跟着整目录打包/备份/快照一起外泄。所以挪出分支无条件收紧，
-# 升级场景同样管用。文件不存在（从没生成过）就静默跳过；chmod 失败只告警，不中断安装。
-if [ -f "$APP_DIR/.env" ]; then
-  chmod 600 "$APP_DIR/.env" 2>/dev/null \
-    || warn "收紧 $APP_DIR/.env 权限失败，请手动执行：chmod 600 $APP_DIR/.env"
 fi
 
 # 扫码登录的资料目录：Chromium 的 Cookies sqlite（sessionid 在里面）与整份登录态，

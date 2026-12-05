@@ -53,11 +53,12 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time as _time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 
-from core.util_time import iso, now, parse_iso
+from core.util_time import DRY_RUN_OFF, iso, norm_dry_run, now, parse_iso
 from utils.logger import setup_logger
 
 logger = setup_logger("schedule")
@@ -405,66 +406,76 @@ def load_state(path=None):
     }
 
 
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _thread_lock_for(target: str) -> threading.RLock:
+    key = os.path.realpath(os.path.abspath(str(target or "")))
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
+
 @contextmanager
 def _state_lock(target, timeout=2.0):
-    """给"读-改-写整个状态文件"加一把**跨进程**的小锁（`<状态文件>.lock`）。
+    """给"读-改-写整个状态文件"加一把**线程 + 跨进程**的小锁（`<状态文件>.lock`）。
 
     ★ 为什么需要它：`save_marks` 的合并要先读磁盘再写回，如果两个进程（sender
-      收尾 + 面板扫码成功回调）同时做这件事，两边都读到同一份旧文件，各自把
-      自己的改动写进去，最后一个 `os.replace` 赢 —— 另一个进程刚记的账**丢了**。
-      光靠 `os.replace` 的原子性救不了这种情况（原子性只保证文件不会写坏，
-      不保证不丢更新）。
+      收尾 + 面板扫码成功回调）或同进程多条线程同时做这件事，两边都读到同一份
+      旧文件，各自把自己的改动写进去，最后一个 `os.replace` 赢 —— 另一个进程
+      刚记的账**丢了**。
 
     行为约定：拿不到锁（超时）**不阻塞**发送流程 —— 照样去合并写，只是退回
     "尽力而为"。宁可偶尔丢一次合并，也不能因为一个锁文件让整轮发送卡死。
     """
-    if fcntl is None:                    # Windows：没有 flock，尽力而为
-        yield False
-        return
+    tlock = _thread_lock_for(target)
+    if fcntl is None:                    # Windows：没有 flock，同进程至少保证线程锁互斥
+        with tlock:
+            yield False
+            return
     lock_path = target + ".lock"
     handle = None
     acquired = False
-    try:
-        directory = os.path.dirname(os.path.abspath(lock_path))
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        handle = open(lock_path, "a+")
-    except OSError as exc:
-        # ★ 拿不到锁文件（目录只读 / 路径上是个普通文件 / 磁盘满 / fd 用尽）时
-        #   **不能抛**：这个上下文管理器裹在 `save_marks` 外面，而 `save_marks`
-        #   跑在 `core/tasks.py` 收尾的 finally 里 —— 从那里抛出去，同一段的
-        #   记账、finished_at、账本追加会被一起带走：整轮发送在面板上**不留任何
-        #   痕迹**（用户看到的是"什么都没发生"），下一轮还会把发过的账号重发一遍。
-        #   契约本来就是"不抛、拿不到锁就尽力而为"（见上面 2 行），退化即可。
-        logger.warning(
-            f"⚠️ 发送时间表拿不到锁（{lock_path}）：{type(exc).__name__}: {exc} —— "
-            f"本次合并写不加锁，可能与面板的改动互相覆盖"
-        )
-        yield False
-        return
-    try:
-        deadline = _time.time() + max(0.0, float(timeout))
-        while True:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-                break
-            except OSError:
-                if _time.time() >= deadline:
+    with tlock:
+        try:
+            directory = os.path.dirname(os.path.abspath(lock_path))
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            handle = open(lock_path, "a+")
+        except OSError as exc:
+            logger.warning(
+                f"⚠️ 发送时间表拿不到锁（{lock_path}）：{type(exc).__name__}: {exc} —— "
+                f"本次合并写不加锁，可能与面板的改动互相覆盖"
+            )
+            yield False
+            return
+        try:
+            deadline = _time.time() + max(0.0, float(timeout))
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
                     break
-                _time.sleep(0.05)
-        yield acquired
-    finally:
-        if handle is not None:
-            try:
-                if acquired:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                handle.close()
-            except OSError:
-                pass
+                except OSError:
+                    if _time.time() >= deadline:
+                        break
+                    _time.sleep(0.05)
+            yield acquired
+        finally:
+            if handle is not None:
+                try:
+                    if acquired:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    handle.close()
+                except OSError:
+                    pass
 
 
 def _stamp(record):
@@ -505,6 +516,11 @@ def save_state(state, path=None):
         with handle:
             json.dump(payload, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
         # NamedTemporaryFile 建出来是 600；这个文件历来是 644（同 logs 目录里的
         # 其它文件），保持一致，免得非 root 的读取方（旧部署、排障脚本）突然读不到。
         try:
@@ -557,12 +573,10 @@ def save_marks(state, unique_ids, path=None, *, prune_stale=True):
             current = accounts.get(key)
             if current is not None and _is_relogin_tombstone(current) and _is_real_success(incoming):
                 # ★ 真正的成功比"撤账墓碑"更可信，时间戳不比了。
-                # 场景：面板扫码成功 → 写墓碑（撤销时刻）→ 与此同时 sender 正跑着
-                # 这一轮，收尾时用**本轮开始时刻**写 ok。开局时刻早于墓碑时刻，
-                # 按时间戳合并就会把 ok 改回 skipped，下一次门铃再发一遍
-                # = 同一天两条火花消息。墓碑的用途只是让"没发出去的"那天能补发，
-                # 一旦这一轮真发出去了，墓碑就已经过期了。
                 accounts[key] = incoming
+                continue
+            if current is not None and _is_real_success(current) and _is_relogin_tombstone(incoming):
+                # ★ 反向保护：绝不让晚落盘的撤账墓碑把已经落盘的真成功改回 skipped。
                 continue
             if current is not None and _newer(current, incoming):
                 continue           # 磁盘上的更新 → 认输，别拿旧快照盖回去
@@ -752,6 +766,8 @@ def requeue_after_relogin(unique_id, *, when=None, state=None, runs=None,
     for record in runs or []:
         if not isinstance(record, dict):
             continue
+        if norm_dry_run(record.get("dry_run")) != DRY_RUN_OFF:
+            continue
         if not str(record.get("started_at") or "").startswith(today):
             continue
         for account in record.get("accounts") or []:
@@ -790,14 +806,19 @@ def requeue_after_relogin(unique_id, *, when=None, state=None, runs=None,
         return {"requeued": ok, "saved": False,
                 "reason": "" if ok else "no-mark", "dry_run": True}
     try:
-        # 这里是**跨进程**改状态文件：不能整体覆盖。sender 可能正跑着这一轮，
-        # 它手里那份快照是几分钟前读的，收尾时会合并写一遍 —— 所以撤账要写成
-        # `skipped` 墓碑（带撤销时刻）再按时间戳合并，sender 才会认输；
-        # 直接删掉的话文件里没有时间戳可比，它会把 error 记录原样写回，
-        # 当天火花再次静默丢失（2026-10-09 走的正是这条路径）。
-        state = load_state()
-        changed = retract_mark(state, uid, when=when)
-        saved = save_marks(state, [uid]) if changed else False
+        # ★ 在 `_state_lock` 内读取最新磁盘状态并复核 `STATUS_OK`，消除“读完状态 →
+        #   写入撤账墓碑”之间被并发 sender 提交的真成功覆盖掉（TOCTOU）。
+        target = state_path()
+        with _state_lock(target):
+            disk_state = load_state(target)
+            disk_mark = entry_for(disk_state, uid, when=when)
+            if isinstance(disk_mark, dict) and str(disk_mark.get("status") or "") == STATUS_OK:
+                return {"requeued": False, "saved": False, "reason": "already-sent"}
+            changed = retract_mark(disk_state, uid, when=when)
+            if not changed:
+                return {"requeued": False, "saved": False, "reason": "no-mark"}
+            prune(disk_state)
+            saved = save_state(disk_state, target)
     except Exception as exc:  # noqa: BLE001
         return {"requeued": False, "saved": False, "reason": f"{type(exc).__name__}: {exc}"}
     return {"requeued": bool(changed), "saved": bool(saved),

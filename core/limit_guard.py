@@ -26,7 +26,15 @@ import json
 import os
 import random
 import tempfile
+import threading
+import time as _time
+from contextlib import contextmanager
 from datetime import timedelta
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 from core.util_time import cooldown_human, iso, now, parse_iso  # noqa: F401  (re-export)
 
@@ -121,6 +129,63 @@ def default_state_path():
     return resolve_path(os.getenv("RATE_LIMIT_FILE") or os.path.join("logs", "rate_limit.json"))
 
 
+_LIMIT_LOCKS_GUARD = threading.Lock()
+_LIMIT_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _thread_lock_for(path: str) -> threading.RLock:
+    key = os.path.realpath(os.path.abspath(str(path or "")))
+    with _LIMIT_LOCKS_GUARD:
+        lock = _LIMIT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _LIMIT_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _state_lock(path: str, timeout: float = 2.0):
+    tlock = _thread_lock_for(path)
+    if fcntl is None:
+        with tlock:
+            yield False
+            return
+    lock_path = path + ".lock"
+    handle = None
+    acquired = False
+    with tlock:
+        try:
+            d = os.path.dirname(os.path.abspath(lock_path))
+            if d:
+                os.makedirs(d, exist_ok=True)
+            handle = open(lock_path, "a+")
+        except OSError:
+            yield False
+            return
+        try:
+            deadline = _time.time() + max(0.0, float(timeout))
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError:
+                    if _time.time() >= deadline:
+                        break
+                    _time.sleep(0.05)
+            yield acquired
+        finally:
+            try:
+                if acquired:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
 class LimitGuard:
     """熔断状态机：读/写一个 JSON 文件，进程间用文件系统同步。
 
@@ -201,32 +266,51 @@ class LimitGuard:
             "target": target,
             "run_id": run_id,
         }
-        self._write(rec)
+        with _state_lock(self.path):
+            self._write(rec)
         return rec
 
     def clear(self):
         """清掉冷却（人工"我知道没事了，继续跑"）。返回是否有文件被删。"""
-        try:
-            os.remove(self.path)
-            return True
-        except OSError:
-            return False
+        with _state_lock(self.path):
+            try:
+                os.remove(self.path)
+                return True
+            except OSError:
+                return False
+
+    def clear_if_expired(self, at=None):
+        """仅当冷却文件确实存在且已经过期时加锁清理，防止与并发 trip() 竞态。"""
+        with _state_lock(self.path):
+            rec = self.read()
+            if not rec:
+                return False
+            until = parse_iso(rec.get("cooldown_until"))
+            ref = (at or now()).replace(microsecond=0)
+            if until is not None and until > ref:
+                return False
+            try:
+                os.remove(self.path)
+                return True
+            except OSError:
+                return False
 
     def _write(self, rec):
         d = os.path.dirname(os.path.abspath(self.path))
         if d:
             os.makedirs(d, exist_ok=True)
         # 先写临时文件再 replace：避免 web 进程正好读到写了一半的 JSON。
-        # ★ 临时名必须**唯一**：定时器与面板是两个进程，固定的 .tmp 会让它们写
-        #   同一个 inode，可能把对方的半截内容发布出去 —— read() 解析失败是静默
-        #   返回 None，冷却于是被当成"没有"，熔断失效还接着发（喂风控）。
-        #   照抄 core/schedule.py / core/browser_state.py 的做法。
         fd, tmp = tempfile.mkstemp(prefix=os.path.basename(self.path) + ".",
                                    suffix=".tmp", dir=d or ".")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(rec, f, ensure_ascii=False, indent=2)
                 f.write("\n")
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
             os.replace(tmp, self.path)
         except BaseException:
             try:

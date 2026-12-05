@@ -7,7 +7,7 @@ import math
 import time
 from utils.logger import setup_logger
 
-logger = setup_logger(level=logging.DEBUG)
+logger = setup_logger("config", level=os.getenv("LOG_LEVEL", "Info"))
 
 """
 是否启用调试模式
@@ -40,7 +40,7 @@ def resolve_path(value):
     expanded = os.path.expanduser(str(value))
     if os.path.isabs(expanded):
         return expanded
-    return os.path.join(REPO_ROOT, expanded)
+    return os.path.normpath(os.path.join(REPO_ROOT, expanded))
 
 
 #: 上一次已经 `tzset()` 过的 TZ 值；None = 还没有（首次一定执行）。
@@ -419,7 +419,10 @@ def _brief(raw, limit=160):
 
 
 #: 键名里带这些词的一律当凭据：值不进日志，只报长度与指纹。
-SECRET_KEY_HINTS = ("COOKIE", "PASSWORD", "PASSWD", "SECRET", "TOKEN", "SIGNATURE", "HASH")
+SECRET_KEY_HINTS = (
+    "COOKIE", "PASSWORD", "PASSWD", "SECRET", "TOKEN", "SIGNATURE", "HASH",
+    "PROXY", "WEBHOOK", "API_KEY",
+)
 
 
 def _secret_key(key) -> bool:
@@ -502,6 +505,21 @@ def task_enabled(task):
     return True
 
 
+def _redact_tasks_for_debug(tasks):
+    """在 DEBUG 日志中打 tasks 时遮掩每账号代理里的密码与账号部分。"""
+    from core import proxy as proxy_mod
+
+    safe = []
+    for item in tasks or []:
+        if isinstance(item, dict) and item.get("proxy"):
+            copy_item = dict(item)
+            copy_item["proxy"] = proxy_mod.mask(str(item.get("proxy") or ""))
+            safe.append(copy_item)
+        else:
+            safe.append(item)
+    return safe
+
+
 def get_userData():
     """
     获取用户数据目录
@@ -538,7 +556,10 @@ def get_userData():
         tasks = []
 
     if DEBUG:
-        logger.info(f"读取到tasks：{tasks}")
+        try:
+            logger.info(f"读取到tasks：{_redact_tasks_for_debug(tasks)}")
+        except Exception:
+            logger.info(f"读取到tasks：{len(tasks)} 项")
 
     # ★ 先在**局部**变量里建好，最后一次性赋给全局名。`userData = []` 之后再逐个
     #   append，等于把半成品挂在全局名上：面板每个请求都会
@@ -561,9 +582,12 @@ def get_userData():
             logger.warning(f"{username} 的任务  缺少 unique_id 字段，已跳过")
             continue
         cookies_key = f"cookies_{unique_id}".upper()
-        cookies_str = (
-            os.getenv(cookies_key, "").encode("utf-8").decode("unicode_escape")
-        )
+        raw_cookies = os.getenv(cookies_key, "")
+        try:
+            cookies_str = raw_cookies.encode("utf-8").decode("unicode_escape")
+        except (UnicodeDecodeError, ValueError):
+            logger.warning(f"{username} 的任务 {cookies_key} 转义解码失败，按原文解析")
+            cookies_str = raw_cookies
         if not cookies_str:
             logger.warning(f"{username} 的任务 缺少 {cookies_key} 环境变量，已跳过")
             continue

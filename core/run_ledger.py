@@ -21,10 +21,17 @@ import cloakbrowser），所以**仪表盘不能 import 它**。这个模块反�
 **追加写 + 坏行容忍**：账本是"事实记录"，宁可留一行废数据，也不要因为
 一次写坏就把整段历史丢掉。
 """
+from contextlib import contextmanager
 import json
 import os
+import threading
 import time
 import uuid
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 from core.util_time import iso, make_run_id, norm_dry_run, now, parse_iso, resolve_dry_run  # noqa: F401
 
@@ -98,6 +105,60 @@ def run_source(default=SOURCE_CLI, env=None):
     return raw.strip().lower() or default
 
 
+_FILE_LOCKS_GUARD = threading.Lock()
+_FILE_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _thread_lock_for(path: str) -> threading.RLock:
+    key = os.path.realpath(os.path.abspath(str(path or "")))
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _FILE_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _op_lock(lock_file: str, timeout: float = 2.0):
+    tlock = _thread_lock_for(lock_file)
+    if fcntl is None:
+        with tlock:
+            yield False
+            return
+    handle = None
+    acquired = False
+    with tlock:
+        try:
+            _ensure_dir(lock_file)
+            handle = open(lock_file, "a+")
+        except OSError:
+            yield False
+            return
+        try:
+            deadline = time.time() + max(0.0, float(timeout))
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.time() >= deadline:
+                        break
+                    time.sleep(0.02)
+            yield acquired
+        finally:
+            try:
+                if acquired:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
 def _ensure_dir(path):
     d = os.path.dirname(os.path.abspath(path))
     if d:
@@ -122,26 +183,17 @@ def append_run(record, path=None):
     path = path or ledger_path()
     try:
         _ensure_dir(path)
-        with open(path, "a+b") as f:
-            # 先确保**最后一行以 \n 结尾**再追加：上一轮如果被 SIGKILL / 断电
-            # 砍在半行上，直接 append 会把两条记录拼成一行 —— 那一行 JSON 解析
-            # 失败，于是**两条**历史一起变成坏行被 read_runs 丢掉（丢的不只是
-            # 那半条）。先补一个换行，半条留在原地当坏行，新记录仍是好记录。
-            if not _tail_is_newline(f):
-                f.write(b"\n")
-            # default=str：万一条目里混进 datetime/time 这类不可序列化的东西，
-            # 降级成字符串写下去，而不是抛 TypeError 把整轮任务的收尾炸掉
-            # （2026-10-01 真机验证时正撞上：禁跑窗口的记录里带了个 time 元组，
-            #  任务已经跑完了，却因为写账本失败把记录整个丢掉）。
-            f.write((json.dumps(record, ensure_ascii=False, default=str) + "\n").encode("utf-8"))
-            # flush + fsync：账本只在**每轮收尾**写一次，代价可以忽略；不落盘的话
-            # 机器掉电/被硬关时这一轮的记录会随页缓存一起消失，面板的"最近运行"
-            # 与限流冷却的追溯就断档了。fsync 失败不当作写失败（数据已进内核）。
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:  # pragma: no cover - 某些文件系统不支持 fsync
-                pass
+        line_bytes = (json.dumps(record, ensure_ascii=False, default=str) + "\n").encode("utf-8")
+        with _op_lock(str(path) + ".lock"):
+            with open(path, "a+b") as f:
+                # 先确保**最后一行以 \n 结尾**再追加，合并成单次 write 避免并发写交错。
+                chunk = line_bytes if _tail_is_newline(f) else (b"\n" + line_bytes)
+                f.write(chunk)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:  # pragma: no cover - 某些文件系统不支持 fsync
+                    pass
         return True
     except (OSError, ValueError, TypeError):
         # ValueError：路径里带 NUL 之类（Windows 上还会碰见非法字符）时
@@ -153,26 +205,47 @@ def append_run(record, path=None):
 # ---- 读 -------------------------------------------------------------------
 
 def read_runs(limit=20, path=None):
-    """读最近 `limit` 轮，**最新的在前**。坏行跳过，文件不存在返回 []。"""
+    """读最近 `limit` 轮，**最新的在前**。从文件尾部逆向分块读取，坏行跳过。"""
     path = path or ledger_path()
+    wanted = max(1, int(limit))
+    out = []
+    chunk_size = 64 * 1024
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            carry = b""
+            while pos > 0 and len(out) < wanted:
+                step = min(chunk_size, pos)
+                pos -= step
+                f.seek(pos)
+                block = f.read(step) + carry
+                lines = block.splitlines()
+                carry = lines[0] if pos > 0 and lines else b""
+                scan = lines[1:] if pos > 0 else lines
+                for raw_line in reversed(scan):
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(rec, dict):
+                        out.append(rec)
+                        if len(out) >= wanted:
+                            break
+            if pos == 0 and carry and len(out) < wanted:
+                line = carry.decode("utf-8", errors="replace").strip()
+                if line:
+                    try:
+                        rec = json.loads(line)
+                        if isinstance(rec, dict):
+                            out.append(rec)
+                    except ValueError:
+                        pass
     except OSError:
         return []
-    out = []
-    for line in reversed(lines):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue          # 坏行跳过，不影响其余历史
-        if isinstance(rec, dict):
-            out.append(rec)
-        if len(out) >= max(1, int(limit)):
-            break
     return out
 
 
@@ -348,51 +421,46 @@ class RunLock:
                # run_id 只是给人看的：仪表盘拿它跟账本对上；锁的互斥性只靠 O_EXCL + token
                "run_id": self.run_id,
                "accounts": self.accounts}
-        for attempt in (1, 2):
-            try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            except FileExistsError:
-                info = lock_info(path=self.path)
-                if attempt == 1 and (info is None or info.get("stale")):
-                    # 残留锁：删掉重试一次。**只删一次**，避免和刚抢到的进程打架
-                    #
-                    # info is None = 锁文件在、但读不出来（0 字节 / 半截 JSON）。
-                    # acquire() 是先 O_CREAT|O_EXCL 建文件、再 json.dump 写内容，
-                    # 中间被 kill -9 / 断电就会留下这么一个文件。以前它既不判 stale
-                    # 也不清，于是**此后每一次运行都被拒**，而面板还显示「空闲」
-                    # （lock_info 同样读不出来）—— 只能人工登机器 rm。
-                    # 但「刚建出来的空文件」是合法的中间态，所以给它一个宽限期：
-                    # 真在跑的进程几毫秒内就写完了。
-                    if info is not None or _lock_age(self.path) > CORRUPT_LOCK_GRACE_SECONDS:
-                        try:
-                            os.remove(self.path)
-                        except OSError:
-                            pass
-                        continue
-                raise RunLocked(info)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(rec, f, ensure_ascii=False)
-            self.record = rec
-            self.acquired = True
-            return rec
+        payload = json.dumps(rec, ensure_ascii=False).encode("utf-8")
+        with _op_lock(str(self.path) + ".op"):
+            for attempt in (1, 2):
+                try:
+                    fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                except FileExistsError:
+                    info = lock_info(path=self.path)
+                    if attempt == 1 and (info is None or info.get("stale")):
+                        if info is not None or _lock_age(self.path) > CORRUPT_LOCK_GRACE_SECONDS:
+                            try:
+                                os.remove(self.path)
+                            except OSError:
+                                pass
+                            continue
+                    raise RunLocked(info)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(payload)
+                    f.flush()
+                self.record = rec
+                self.acquired = True
+                return rec
         raise RunLocked(lock_info(path=self.path))
 
     def release(self):
         if not self.acquired:
             return False
-        try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                cur = json.load(f)
-        except (OSError, ValueError):
-            cur = None
-        if isinstance(cur, dict) and cur.get("token") not in (None, self.token):
-            return False         # 已经不是我的锁了，别动
-        try:
-            os.remove(self.path)
-        except OSError:
-            pass
-        self.acquired = False
-        return True
+        with _op_lock(str(self.path) + ".op"):
+            try:
+                with open(self.path, "r", encoding="utf-8") as f:
+                    cur = json.load(f)
+            except (OSError, ValueError):
+                cur = None
+            if not isinstance(cur, dict) or cur.get("token") != self.token:
+                return False         # 已不是自己的锁或正在被别的进程重建，别删
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+            self.acquired = False
+            return True
 
     def __enter__(self):
         self.acquire()

@@ -1,5 +1,7 @@
 import logging
 import os
+import re
+import threading
 from pathlib import Path
 
 LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(filename)s:%(lineno)d - %(message)s"
@@ -11,6 +13,24 @@ LOG_FILE = str(Path(__file__).resolve().parent.parent / "logs" / "app.log")
 
 #: 所有 logger 共用的那**一个**文件 handler（`_file_handler()` 里惰性创建）。
 _FILE_HANDLER = None
+_LOGGER_LOCK = threading.RLock()
+_CRED_URL_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)([^\s/@]+@)")
+
+
+class _RedactingFilter(logging.Filter):
+    """兜底脱敏：防止 URL 内的 user:pass@ 凭据误打进控制台或日志文件。"""
+
+    def filter(self, record):
+        msg = record.getMessage() if record.args else record.msg
+        if isinstance(msg, str) and "://" in msg and "@" in msg:
+            redacted = _CRED_URL_RE.sub(r"\1***@", msg)
+            if redacted != msg:
+                record.msg = redacted
+                record.args = ()
+        return True
+
+
+_REDACT_FILTER = _RedactingFilter()
 
 
 def _file_handler():
@@ -34,12 +54,13 @@ def _file_handler():
     否则后续所有日志都会往一个关掉的流里写。
     """
     global _FILE_HANDLER
-    stream = getattr(_FILE_HANDLER, "stream", None)
-    if _FILE_HANDLER is None or stream is None or getattr(stream, "closed", False):
-        _FILE_HANDLER = logging.FileHandler(LOG_FILE, encoding="utf-8")
-        # NOTSET = 不过滤，实际档位由各 logger 自己那层管（见 setup_logger）
-        _FILE_HANDLER.setLevel(logging.NOTSET)
-    return _FILE_HANDLER
+    with _LOGGER_LOCK:
+        stream = getattr(_FILE_HANDLER, "stream", None)
+        if _FILE_HANDLER is None or stream is None or getattr(stream, "closed", False):
+            _FILE_HANDLER = logging.FileHandler(LOG_FILE, encoding="utf-8")
+            # NOTSET = 不过滤，实际档位由各 logger 自己那层管（见 setup_logger）
+            _FILE_HANDLER.setLevel(logging.NOTSET)
+        return _FILE_HANDLER
 
 
 def resolve_log_level(level):
@@ -63,27 +84,39 @@ def setup_logger(name="app", level="Info"):
     resolved_level = resolve_log_level(level)
     os.makedirs(os.path.dirname(LOG_FILE) or ".", exist_ok=True)
 
-    logger = logging.getLogger(name)
-    logger.setLevel(resolved_level)
-    logger.propagate = False
+    with _LOGGER_LOCK:
+        logger = logging.getLogger(name)
+        logger.setLevel(resolved_level)
+        logger.propagate = False
 
-    formatter = logging.Formatter(LOG_FORMAT)
+        formatter = logging.Formatter(LOG_FORMAT)
+        shared = _file_handler()
 
-    if not logger.handlers:
-        console_handler = logging.StreamHandler()
-        logger.addHandler(console_handler)
-        logger.addHandler(_file_handler())
+        if not logger.handlers:
+            console_handler = logging.StreamHandler()
+            console_handler.addFilter(_REDACT_FILTER)
+            logger.addHandler(console_handler)
+            logger.addHandler(shared)
+        else:
+            for existing in list(logger.handlers):
+                if isinstance(existing, logging.FileHandler) and existing is not shared:
+                    existing_stream = getattr(existing, "stream", None)
+                    if existing_stream is None or getattr(existing_stream, "closed", False):
+                        logger.removeHandler(existing)
+                        logger.addHandler(shared)
 
-    shared = _file_handler()
-    for handler in logger.handlers:
-        handler.setFormatter(formatter)
-        # 共用的文件 handler 不跟着单个 logger 的档位走 —— 它是全局的，
-        # 后建的 logger（level=Info）会把先建的（level=Debug）的写盘档位一起
-        # 改掉。它固定 NOTSET，各 logger 按自己的 level 过滤。
-        if handler is not shared:
-            handler.setLevel(resolved_level)
+        if _REDACT_FILTER not in logger.filters:
+            logger.addFilter(_REDACT_FILTER)
 
-    return logger
+        for handler in logger.handlers:
+            handler.setFormatter(formatter)
+            # 共用的文件 handler 不跟着单个 logger 的档位走 —— 它是全局的，
+            # 后建的 logger（level=Info）会把先建的（level=Debug）的写盘档位一起
+            # 改掉。它固定 NOTSET，各 logger 按自己的 level 过滤。
+            if handler is not shared:
+                handler.setLevel(resolved_level)
+
+        return logger
 
 
 if __name__ == "__main__":

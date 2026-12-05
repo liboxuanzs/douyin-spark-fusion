@@ -29,6 +29,8 @@ import os
 from datetime import datetime, time, timedelta
 from typing import Any, Dict, Optional, Tuple
 
+from core.util_time import now as core_now
+
 # 关掉窗口的写法（大小写不敏感）
 _OFF_VALUES = ("", "off", "none", "no", "0", "false", "disable", "disabled")
 
@@ -123,7 +125,7 @@ def check(at: Optional[datetime] = None, env: Optional[Dict[str, str]] = None) -
     "until": ISO 字符串 or "", "override": bool, "reason": str}``。
     ``active`` 已经把 override 与"窗口写法不合法"都算进去了 —— 调用方只需要看它。
     """
-    at = at or datetime.now()
+    at = at or core_now()
     spec = window_spec(env)
     window = parse(spec)
     ovr = override(env)

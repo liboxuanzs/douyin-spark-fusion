@@ -103,6 +103,10 @@ def _install_sigterm_handler():
     import signal
 
     def _stop(signum, _frame):
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        except (ValueError, OSError, AttributeError):
+            pass
         raise SystemExit(128 + int(signum))
 
     try:
@@ -139,16 +143,14 @@ def _parse_flags(args):
         elif item == "--force-all":
             force_all = True
         elif (item in MAINTENANCE_SWITCHES or item in DOCTOR_SWITCHES
+              or item in ("-h", "--help")
               or item.startswith("--older-than=")):
-            # `prune` 子命令自己的开关（见 `_parse_maintenance`）。放在这里只是
-            # 为了让它们**不落进**下面那条"以 - 开头就报错"的分支：否则
-            # `python main.py prune --apply` 会被判成"认不出来的开关：--apply"。
-            #
-            # ★ 它们**不进 rest**（`pass` 就是丢掉），所以 `_prune()` 不能读
-            #   `_ARGS` —— 那样 `--apply` 会被静默吞掉，`prune --apply` 退化成
-            #   纯预演（用户以为删了，其实一个文件都没动，而且没有任何提示）。
-            #   `_prune()` 因此直接解析 `sys.argv[1:]`。
             pass
+        elif item == "--older-than":
+            if index + 1 >= len(args):
+                error = error or "--older-than 后面要跟天数（例如 --older-than 7）"
+            else:
+                index += 1
         elif item.startswith("--only="):
             only = item.split("=", 1)[1].strip()
         elif item in ("--only", "-o"):
@@ -170,7 +172,10 @@ def _parse_flags(args):
         else:
             rest.append(item)
         index += 1
-    if not error and not only and any(a in ("--only", "-o", "--only=") for a in args):
+    if not error and not only and any(
+        a in ("--only", "-o") or (a.startswith("--only=") and not a.split("=", 1)[1].strip())
+        for a in args
+    ):
         error = "--only 后面要跟抖音号或昵称"
     return ("all" if force_all else force), only, rest, error
 

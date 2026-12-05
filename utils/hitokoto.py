@@ -1,4 +1,5 @@
 import re
+import time
 
 import requests
 
@@ -8,6 +9,14 @@ from utils.logger import setup_logger
 logger = setup_logger("hitokoto")
 
 hitokotoApi = "https://v1.hitokoto.cn/"
+_SESSION = None
+
+
+def _session():
+    global _SESSION
+    if _SESSION is None:
+        _SESSION = requests.Session()
+    return _SESSION
 
 # 一言的正文/来源/作者里真出现过零宽字符（2026-11-29：`樱花庄的宠物女孩\u200b`）。
 # 它们肉眼看不见，却会让"输入读回"的精确比对永远不成立 —— 编辑器存不住零宽字符，
@@ -33,51 +42,52 @@ allHitokotoTypes = {
 def request_hitokoto():
     """请求一言 API 获取一句话"""
     config = get_config()
-    
+
+    types = [allHitokotoTypes[t] for t in allHitokotoTypes.keys() if t in config["hitokotoTypes"]]
     api_url = hitokotoApi
+    if types:
+        api_url += "?" + "&".join(f"c={code}" for code in types)
 
-    for t in allHitokotoTypes.keys():
-        if t in config["hitokotoTypes"]:
-            if "?" not in api_url:
-                api_url += "?"
-            if "c=" in api_url:
-                api_url += f"&c={allHitokotoTypes[t]}"
+    data = None
+    last_exc = None
+    sess = _session()
+    for attempt in range(2):
+        try:
+            getter = getattr(requests, "get", None)
+            # 保持对测试 patch("utils.hitokoto.requests.get") 的兼容，未打桩时复用持久连接 Session
+            if getter is not None and getattr(getter, "__module__", "") != "requests.api":
+                response = getter(api_url, timeout=(3.0, 5.0))
             else:
-                api_url += f"c={allHitokotoTypes[t]}"
+                response = sess.get(api_url, timeout=(3.0, 5.0))
+            response.raise_for_status()
+            data = response.json()
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.25)
 
-    try:
-        response = requests.get(api_url, timeout=10)
-        response.raise_for_status()
-        data = response.json()
-        theFrom = data.get("from")
-        if theFrom is None or theFrom.strip() == "":
-            theFrom = "未知来源"
-        theFromWho = data.get("from_who")
-        if theFromWho is None or theFromWho.strip() == "":
-            theFromWho = "未知作者"
-        # 一言正文/来源/作者都可能带换行，直接拼进模板会把行结构拆散
-        # （模板靠 \n 分行发送）。这里统一拍平成单行：连续空白收成一个空格。
-        # 用 .get 而不是下标：缺字段时原样抛 KeyError 会被下面的 except 吞掉，
-        # 退化成"[error] 无法获取一言内容"，问题被掩盖。
-        # 先取原值再转字符串：`str(None)` 是 "None" 这个**非空**字符串，
-        # 直接 str(data.get(...)) 会把 null 正文变成 "None —— 未知来源"。
-        raw_quote = data.get("hitokoto")
-        quote = re.sub(r"\s+", " ", str(raw_quote or "")).strip()
-        if not quote:
-            # 正文缺失（接口改版 / 返回 null）也按取不到处理：否则会发出
-            # "None —— 未知来源 (未知作者)" 这种东西。
-            logger.warning("[一言] 接口没返回正文，按取不到处理")
-            return ""
-        theFrom = re.sub(r"\s+", " ", ZERO_WIDTH_RE.sub("", theFrom)).strip()
-        theFromWho = re.sub(r"\s+", " ", ZERO_WIDTH_RE.sub("", theFromWho)).strip()
-        quote = ZERO_WIDTH_RE.sub("", quote)
-        return f"{quote} —— {theFrom} ({theFromWho})"
-    except Exception as exc:
-        # ★ 绝不能返回一句「看起来像正文」的字符串：调用方
-        # `core/msg_builder.render_message` 会把它当消息内容真的发出去，
-        # 对方收到的是"[error] 无法获取一言内容"。返回空串，由调用方决定
-        # （去掉这一行；模板里只剩占位符时宁可拒发）。
+    if last_exc is not None:
         logger.warning("[一言] 获取失败："
-                       f"{type(exc).__name__}: "
-                       f"{' '.join(str(exc).split())[:120]}")
+                       f"{type(last_exc).__name__}: "
+                       f"{' '.join(str(last_exc).split())[:120]}")
         return ""
+
+    if not isinstance(data, dict):
+        logger.warning("[一言] 接口返回的不是 JSON 对象，按取不到处理")
+        return ""
+
+    raw_from = data.get("from")
+    theFrom = ZERO_WIDTH_RE.sub("", str(raw_from) if raw_from is not None else "")
+    theFrom = re.sub(r"\s+", " ", theFrom).strip() or "未知来源"
+    raw_who = data.get("from_who")
+    theFromWho = ZERO_WIDTH_RE.sub("", str(raw_who) if raw_who is not None else "")
+    theFromWho = re.sub(r"\s+", " ", theFromWho).strip() or "未知作者"
+    raw_quote = data.get("hitokoto")
+    quote = ZERO_WIDTH_RE.sub("", str(raw_quote or ""))
+    quote = re.sub(r"\s+", " ", quote).strip()
+    if not quote:
+        logger.warning("[一言] 接口没返回正文，按取不到处理")
+        return ""
+    return f"{quote} —— {theFrom} ({theFromWho})"

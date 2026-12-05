@@ -170,6 +170,8 @@ TZ=${TZ}
 # CRON_TICK_MINUTES=10 时，应用仍旧按 5 分钟去夹取，夹出一个永不响的 23:55 ——
 # 落在那之后的账号当天一条都发不出去（issue #19）。
 CRON_TICK_MINUTES=${CRON_TICK_MINUTES}
+LEGACY_ONCE_A_DAY=${LEGACY_ONCE_A_DAY}
+RUN_SOURCE=${RUN_SOURCE:-timer}
 ${CRON_SCHEDULE} root /app/docker/run-task.sh >> /proc/1/fd/1 2>> /proc/1/fd/2
 EOF
 
