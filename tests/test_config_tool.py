@@ -1059,13 +1059,24 @@ class DuplicateAndTitleTargetTests(unittest.TestCase):
         self.assertEqual(cfg.accounts[0].targets, ["群聊甲", "u-42"])
 
     def test_clean_names_preserves_homonymous_duplicates(self):
-        from configTool import widgets
-
+        src = (
+            Path(__file__).resolve().parent.parent / "configTool" / "widgets.py"
+        ).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        ns = {}
+        defs = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name in ("_unique_names", "_clean_names")
+        ]
+        exec(compile(ast.Module(body=defs, type_ignores=[]), "widgets.py", "exec"), ns)
         self.assertEqual(
-            widgets._clean_names(["小明", " 小明 ", "", None, "小红"]),
+            ns["_clean_names"](["小明", " 小明 ", "", None, "小红"]),
             ["小明", "小明", "小红"],
         )
-        self.assertEqual(widgets._unique_names(["小明", "小明", "小红"]), ["小明", "小红"])
+        self.assertEqual(ns["_unique_names"](["小明", "小明", "小红"]), ["小明", "小红"])
+        self.assertIn("_clean_names(selected)", src)
 
 
 if __name__ == "__main__":
