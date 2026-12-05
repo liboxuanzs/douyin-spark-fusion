@@ -582,18 +582,24 @@
       if (close) {
         close.hidden = !banner.dismissKey;
         close.dataset.bannerDismiss = banner.dismissKey || "";
-        if (banner.dismissKey) {
-          close.addEventListener("click", () => {
-            rememberBannerDismissed(banner.dismissKey);
-            bannerSignature = null; // 下一次重画时它就该消失
-            updateBanners(banners);
-          });
-        }
       }
       list.appendChild(node);
     });
     renderIcons(); // 克隆来的 <i data-lucide> 也得点亮，不然横幅前面少个图标
   };
+
+  // 事件委托：首屏服务端渲染与轮询克隆来的横幅都能点"知道了"，也不用反复绑监听器。
+  document.addEventListener("click", (event) => {
+    const close =
+      event.target instanceof Element ? event.target.closest("[data-banner-dismiss]") : null;
+    if (!close || !close.closest("[data-status-banner-list]")) return;
+    const key = close.dataset.bannerDismiss || "";
+    if (!key) return;
+    rememberBannerDismissed(key);
+    bannerSignature = null; // 下一次重画时它就该消失
+    const banner = close.closest("[data-status-banner]");
+    if (banner) banner.remove();
+  });
 
   // 首屏是服务端渲染的：已经点过"知道了"的横幅不该等到第一次轮询才消失。
   const dropDismissedBanners = () => {
@@ -714,23 +720,37 @@
         });
         const streakList = row.querySelector("[data-streak-list]");
         if (streakList && Array.isArray(account.streakTargets)) {
-          const items = account.streakTargets.map((item) => {
-            const li = document.createElement("li");
-            li.className =
-              "streak-item" +
-              (item.broken ? " is-broken" : item.known ? " is-ok" : " is-unknown");
-            li.dataset.streakItem = item.key || "";
-            const name = document.createElement("span");
-            name.className = "streak-name";
-            name.textContent = item.label || "";
-            const days = document.createElement("span");
-            days.className = "streak-days";
-            days.dataset.streakDays = "";
-            days.textContent = item.text || "";
-            li.append(name, days);
-            return li;
-          });
-          streakList.replaceChildren(...items);
+          const streakSig = account.streakTargets
+            .map((item) =>
+              [
+                item.key || "",
+                item.label || "",
+                item.text || "",
+                item.broken ? "1" : "0",
+                item.known ? "1" : "0",
+              ].join("\u0000"),
+            )
+            .join("\u0001");
+          if (streakList.dataset.streakSig !== streakSig) {
+            streakList.dataset.streakSig = streakSig;
+            const items = account.streakTargets.map((item) => {
+              const li = document.createElement("li");
+              li.className =
+                "streak-item" +
+                (item.broken ? " is-broken" : item.known ? " is-ok" : " is-unknown");
+              li.dataset.streakItem = item.key || "";
+              const name = document.createElement("span");
+              name.className = "streak-name";
+              name.textContent = item.label || "";
+              const days = document.createElement("span");
+              days.className = "streak-days";
+              days.dataset.streakDays = "";
+              days.textContent = item.text || "";
+              li.append(name, days);
+              return li;
+            });
+            streakList.replaceChildren(...items);
+          }
         }
         row.querySelectorAll("[data-account-confirmed]").forEach((node) => {
           node.textContent = account.confirmed;
@@ -1066,9 +1086,13 @@
 (() => {
   // 节点**每次**重新取：横幅是 10 秒轮询重画的（冷却 / 禁跑窗会自己开始），
   // 只在加载时取一次的话，新出现的那条横幅永远没有倒计时（2026-10-18 issue #10）。
+  let countdownTimer = null;
   const tick = () => {
+    if (document.visibilityState !== "visible") return;
+    if (!document.querySelector("[data-countdown-until]:not([hidden])")) return;
     const now = Date.now();
     document.querySelectorAll("[data-countdown-until]").forEach((node) => {
+      if (node.hidden) return;
       const until = Date.parse(node.dataset.countdownUntil || "");
       const out = node.querySelector("[data-countdown-text]");
       if (!out || Number.isNaN(until)) return;
@@ -1085,7 +1109,16 @@
     });
   };
   tick();
-  window.setInterval(tick, 1000);
+  countdownTimer = window.setInterval(tick, 1000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") tick();
+  });
+  window.addEventListener("pagehide", () => {
+    if (countdownTimer) {
+      window.clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
+  });
 })();
 // B 把图标渲染放在 app.js 最末尾（原件 :1149-1153），而我们只搬了前 378 行，
 // 漏了这一句的结果是：页面上 26 个 <i data-lucide> 全是空的、一个图标都不显示。
@@ -1115,16 +1148,25 @@ window.addEventListener("DOMContentLoaded", renderIcons);
   const timerEl = root.querySelector("[data-login-timer]");
   const statePill = document.querySelector("[data-login-state-label]");
   const persistedOnServer = root.dataset.loginPersisted === "1";
+  const initialSessionId = root.dataset.loginSessionId || "";
   // 二次验证（风控账号）：抖音要一条短信验证码，这块由服务端状态开关。
   const codeWrap = root.querySelector("[data-login-code-wrap]");
   const codeForm = root.querySelector("[data-login-code-form]");
   const codeInput = root.querySelector("[data-login-code-input]");
   const codeStatus = root.querySelector("[data-login-code-status]");
   const shot = root.querySelector("[data-login-shot]");
-  const INTERVAL = 2000;
+  const ACTIVE_INTERVAL = 2000;
+  const IDLE_INTERVAL = 10000;
+  let currentSessionId = initialSessionId;
+  let persistedHandled = persistedOnServer;
+  let sawActive = Boolean(root.dataset.loginState && !["idle", "done", "error", "cancelled"].includes(root.dataset.loginState));
   let lastQrSeq = root.dataset.qrSeq || "0";
   let lastShotSeq = "0";
   let reloading = false;
+  let loginInflight = false;
+  let loginActive = sawActive;
+  let loginStopped = false;
+  let loginTimer = null;
 
   const setText = (node, text) => {
     if (!node) return;
@@ -1140,6 +1182,15 @@ window.addEventListener("DOMContentLoaded", renderIcons);
   const apply = (data) => {
     if (!data || !data.ok) return;
     const session = data.session || {};
+    const sessionId = String(session.id || "");
+    if (sessionId !== currentSessionId) {
+      currentSessionId = sessionId;
+      lastQrSeq = "";
+      lastShotSeq = "";
+      persistedHandled = sessionId === initialSessionId && persistedOnServer;
+      sawActive = false;
+    }
+    root.dataset.loginSessionId = sessionId;
     root.dataset.loginState = session.state || "";
     if (statePill) statePill.textContent = session.state_label || "";
     setText(statusEl, session.message || "");
@@ -1166,6 +1217,8 @@ window.addEventListener("DOMContentLoaded", renderIcons);
         setText(qrStatus, "用抖音 App 扫这张码，然后在手机上确认。");
       } else {
         qr.hidden = true;
+        qr.removeAttribute("src");
+        lastQrSeq = "";
         setText(qrStatus, session.active ? "正在获取二维码…" : "点「开始扫码登录」，二维码会显示在这里。");
       }
     }
@@ -1190,10 +1243,13 @@ window.addEventListener("DOMContentLoaded", renderIcons);
           shot.src = `/ops/login/shot.png?v=${shotSeq}`;
         }
       } else {
+        lastShotSeq = "";
         shot.removeAttribute("src");
       }
     }
     const active = Boolean(session.active);
+    loginActive = active;
+    sawActive = sawActive || active;
     if (startBtn) startBtn.disabled = active;
     if (cancelBtn) cancelBtn.disabled = !active;
     // 账号卡上的「重新登录」跟着扫码会话一起动：它和这块面板是同一件事，只等 10 秒
@@ -1202,23 +1258,40 @@ window.addEventListener("DOMContentLoaded", renderIcons);
     if (timerEl) {
       timerEl.textContent = active ? `已进行 ${session.age_seconds || 0} 秒` : "";
     }
-    if (session.persist && !persistedOnServer && !reloading) {
+    if (session.persist && (!persistedHandled || sawActive) && !reloading) {
+      persistedHandled = true;
       reloading = true;
       window.location.reload();
     }
   };
 
+  const scheduleLogin = () => {
+    if (loginTimer) window.clearTimeout(loginTimer);
+    if (loginStopped) return;
+    loginTimer = window.setTimeout(poll, loginActive ? ACTIVE_INTERVAL : IDLE_INTERVAL);
+  };
+
   const poll = async () => {
-    if (document.visibilityState !== "visible") return;
+    if (document.visibilityState !== "visible" || loginInflight || loginStopped) return;
+    loginInflight = true;
     try {
       const response = await fetch("/api/ops/login", {
         credentials: "same-origin",
         headers: { Accept: "application/json" },
+        cache: "no-store",
       });
+      if (response.status === 401) {
+        loginStopped = true;
+        setText(statusEl, "登录已过期，请重新登录");
+        return;
+      }
       if (!response.ok) return;
       apply(await response.json());
     } catch (error) {
       /* 网络抖动就跳过这一轮，下一次轮询会补上 */
+    } finally {
+      loginInflight = false;
+      scheduleLogin();
     }
   };
 
@@ -1252,8 +1325,16 @@ window.addEventListener("DOMContentLoaded", renderIcons);
     });
   }
 
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") poll();
+  });
+  window.addEventListener("pagehide", () => {
+    if (loginTimer) {
+      window.clearTimeout(loginTimer);
+      loginTimer = null;
+    }
+  });
   poll();
-  window.setInterval(poll, INTERVAL);
 })();
 
 
@@ -1302,9 +1383,14 @@ window.addEventListener("DOMContentLoaded", renderIcons);
   // 没读过、也没有已读结果时整条藏起来：状态条只在"正在读 / 读完了 / 读失败"时有意义
   const statusWrap = document.querySelector("[data-friend-status-wrap]");
   const ACTIVE = ["starting", "opening", "ready", "scanning"];
-  const INTERVAL = 2000;
+  const ACTIVE_INTERVAL = 2000;
+  const IDLE_INTERVAL = 10000;
   let lastState = statusEl.dataset.friendState || "";
   let sawActive = ACTIVE.includes(lastState);
+  let friendActive = sawActive;
+  let friendInflight = false;
+  let friendStopped = false;
+  let friendTimer = null;
 
   const apply = (data) => {
     const session = (data && data.session) || {};
@@ -1325,6 +1411,7 @@ window.addEventListener("DOMContentLoaded", renderIcons);
       statusText.textContent = bits.join(" · ");
     }
     const active = Boolean(session.active);
+    friendActive = active;
     sawActive = sawActive || active;
     if (sawActive && !active) {
       sawActive = false;
@@ -1334,22 +1421,45 @@ window.addEventListener("DOMContentLoaded", renderIcons);
     lastState = state;
   };
 
+  const scheduleFriend = () => {
+    if (friendTimer) window.clearTimeout(friendTimer);
+    if (friendStopped) return;
+    friendTimer = window.setTimeout(poll, friendActive ? ACTIVE_INTERVAL : IDLE_INTERVAL);
+  };
+
   const poll = async () => {
-    if (document.visibilityState !== "visible") return;
+    if (document.visibilityState !== "visible" || friendInflight || friendStopped) return;
+    friendInflight = true;
     try {
       const response = await fetch("/api/ops/friends", {
         credentials: "same-origin",
         headers: { Accept: "application/json" },
+        cache: "no-store",
       });
+      if (response.status === 401) {
+        friendStopped = true;
+        return;
+      }
       if (!response.ok) return;
       apply(await response.json());
     } catch (error) {
       /* 网络抖一下无所谓，下一次轮询会补上 */
+    } finally {
+      friendInflight = false;
+      scheduleFriend();
     }
   };
 
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") poll();
+  });
+  window.addEventListener("pagehide", () => {
+    if (friendTimer) {
+      window.clearTimeout(friendTimer);
+      friendTimer = null;
+    }
+  });
   poll();
-  window.setInterval(poll, INTERVAL);
 })();
 
 
@@ -1660,12 +1770,14 @@ window.addEventListener("DOMContentLoaded", renderIcons);
     }
   };
 
+  let themeVtToken = 0;
   const switchTheme = (button) => {
     const next = root.dataset.theme === "light" ? "dark" : "light";
     if (reduceMotion() || typeof document.startViewTransition !== "function") {
       paintTheme(next);
       return;
     }
+    const myToken = ++themeVtToken;
     const rect = button.getBoundingClientRect();
     const x = rect.left + rect.width / 2;
     const y = rect.top + rect.height / 2;
@@ -1678,7 +1790,9 @@ window.addEventListener("DOMContentLoaded", renderIcons);
     root.style.setProperty("--vt-r", Math.ceil(radius) + "px");
     root.classList.add("dsf-theme-vt");
     const transition = document.startViewTransition(() => paintTheme(next));
-    transition.finished.finally(() => root.classList.remove("dsf-theme-vt"));
+    transition.finished.finally(() => {
+      if (myToken === themeVtToken) root.classList.remove("dsf-theme-vt");
+    });
   };
 
   // 捕获阶段先于顶部的主题 IIFE 拿到点击：扩散曲面的圆心必须是按钮本身，

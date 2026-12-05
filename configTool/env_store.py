@@ -12,12 +12,19 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import inspect
 import os
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
 
 from dotenv import dotenv_values, set_key, unset_key
 
@@ -189,6 +196,50 @@ class RiskyValueError(ValueError):
     """值会在 `.env` 里被改写/截断时拒绝保存（详见 `risky_values` 的说明）。"""
 
 
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict = {}
+
+
+@contextmanager
+def _file_lock(write_path: Path):
+    """串行化同一 .env 的读-改-写：线程内用 RLock，POSIX 上叠加 fcntl.flock。"""
+    try:
+        key = os.path.realpath(str(write_path))
+    except OSError:
+        key = str(write_path)
+    with _PATH_LOCKS_GUARD:
+        tlock = _PATH_LOCKS.setdefault(key, threading.RLock())
+    lock_file = write_path.parent / f".{write_path.name}.lock"
+    with tlock:
+        if fcntl is None:
+            yield
+            return
+        lock_fd = None
+        try:
+            write_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except OSError:
+            if lock_fd is not None:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+                lock_fd = None
+        try:
+            yield
+        finally:
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+
+
 def _lock_down(target) -> None:
     """POSIX 上把权限收回 600 —— 这个文件里有 Cookie，等于账号本身。
 
@@ -347,56 +398,77 @@ def save_config(config: Config, path=None) -> tuple:
 
     # 真正要改的文件（软链时是它的真身）；备份、比对、写盘都以它为准。
     write_path = _write_target(target)
-    created = not write_path.exists()
 
-    # 先算出"哪些键真的变了"：值没变的一个字节都不碰。
-    managed = config.to_env_map()
-    current: dict = {}
-    if not created:
-        try:
-            current = {
-                key: value
-                for key, value in dotenv_values(str(write_path), interpolate=False).items()
-                if value is not None
-            }
-        except Exception:  # pragma: no cover - 读失败就当"全变了"，写盘仍走原子替换
-            current = {}
-    changed = {key: value for key, value in managed.items() if current.get(key) != value}
+    with _file_lock(write_path):
+        created = not write_path.exists()
 
-    if not changed:
-        # 没有变化就别写：重写一遍会刷新 mtime、滚动备份，还可能被别的进程读到半个文件。
-        _lock_down(write_path)
-        notes.append("没有需要写入的变化")
-    else:
-        if created:
-            write_path.parent.mkdir(parents=True, exist_ok=True)
-        else:
-            # 写之前先收紧**已存在**文件的权限，理由不是"好看"：python-dotenv 的
-            # rewrite() 先 `lstat` 取原 mode，写完把临时文件 chmod 成同一个 mode 再
-            # os.replace（`NamedTemporaryFile(prefix=".tmp_", dir=<.env 所在目录>)`）。
-            # 也就是说 .env 还是 644 时，那个**装着全部 COOKIES_** 的中间态文件也是
-            # 644 —— 进程在 replace 之前被杀掉，就留下一个 644 的完整配置。先收紧，
-            # 中间态继承到的就是 600。放在拒绝检查之后：拒绝保存时连权限都不动。
+        # 先算出"哪些键真的变了"：值没变的一个字节都不碰。
+        managed = config.to_env_map()
+        current: dict = {}
+        if not created:
+            try:
+                current = {
+                    key: value
+                    for key, value in dotenv_values(str(write_path), interpolate=False).items()
+                    if value is not None
+                }
+            except Exception:  # pragma: no cover - 读失败就当"全变了"，写盘仍走原子替换
+                current = {}
+        changed = {key: value for key, value in managed.items() if current.get(key) != value}
+
+        if not changed:
+            # 没有变化就别写：重写一遍会刷新 mtime、滚动备份，还可能被别的进程读到半个文件。
             _lock_down(write_path)
-            backup = _backup(write_path)
-            if backup:
-                notes.append(f"写入前已备份为 {backup}")
-        _atomic_apply(write_path, changed, seed_header=created)
-        if created:
-            notes.append(f"已创建 {target.name}")
+            notes.append("没有需要写入的变化")
+        else:
+            if created:
+                write_path.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                # 写之前先收紧**已存在**文件的权限，理由不是"好看"：python-dotenv 的
+                # rewrite() 先 `lstat` 取原 mode，写完把临时文件 chmod 成同一个 mode 再
+                # os.replace（`NamedTemporaryFile(prefix=".tmp_", dir=<.env 所在目录>)`）。
+                # 也就是说 .env 还是 644 时，那个**装着全部 COOKIES_** 的中间态文件也是
+                # 644 —— 进程在 replace 之前被杀掉，就留下一个 644 的完整配置。先收紧，
+                # 中间态继承到的就是 600。放在拒绝检查之后：拒绝保存时连权限都不动。
+                _lock_down(write_path)
+                backup = _backup(write_path)
+                if backup:
+                    notes.append(f"写入前已备份为 {backup}")
+            _atomic_apply(write_path, changed, seed_header=created)
+            if created:
+                notes.append(f"已创建 {target.name}")
 
-    # 收尾再收一次权限：首建时 set_key 会以默认 umask 创建文件，中间态可能还是 644。
-    _lock_down(write_path)
+        # 收尾再收一次权限：首建时 set_key 会以默认 umask 创建文件，中间态可能还是 644。
+        _lock_down(write_path)
 
-    orphans = sorted(
-        key
-        for key in _all_keys(write_path)
-        if key.startswith("COOKIES_") and key not in managed
-    )
-    if orphans:
-        notes.append(f"检测到 {len(orphans)} 个未使用的旧 Cookie 变量：{', '.join(orphans)}")
+        orphans = sorted(
+            key
+            for key in _all_keys(write_path)
+            if key.startswith("COOKIES_") and key not in managed
+        )
+        if orphans:
+            notes.append(f"检测到 {len(orphans)} 个未使用的旧 Cookie 变量：{', '.join(orphans)}")
 
     return notes, orphans
+
+
+def _atomic_unset(write_path: Path, target: Path, keys: list) -> None:
+    """在同目录临时副本上批量 unset_key 后再一次性 os.replace，避免半删与权限回退。"""
+    temp = write_path.with_name(f".{write_path.name}.configtool-{os.getpid()}-{time.time_ns()}.tmp")
+    try:
+        shutil.copy2(write_path, temp)
+        _lock_down(temp)
+        kwargs = _dotenv_write_kwargs(target)
+        for key in keys:
+            unset_key(str(temp), key, quote_mode="never", encoding="utf-8", **kwargs)
+        _lock_down(temp)
+        os.replace(temp, write_path)
+    except BaseException:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def unset_keys(keys, path=None) -> int:
@@ -405,7 +477,7 @@ def unset_keys(keys, path=None) -> int:
     以前用 `unset_key(...)` 的返回值计数，而它返回的是 `(是否改过, 键名)` 这样一个
     非空元组 —— 对**不存在**的键同样为真。于是"已清理 N 个"永远等于入参个数，
     界面上报的数字是假的（用户以为孤儿键都清掉了，其实一个都没删）。
-    改成比较删除前后的键集合，报出真正删掉的个数。
+    改成写前收紧权限并备份、同目录临时副本原子批量删除、再比较删除前后的键集合。
     """
     target = resolve_path(path)
     if not target.exists():
@@ -416,16 +488,22 @@ def unset_keys(keys, path=None) -> int:
         raise RiskyValueError(symlink_problem)
 
     write_path = _write_target(target)
-    kwargs = _dotenv_write_kwargs(target)
-    before = set(_all_keys(write_path))
-    for key in keys:
-        if key not in before:
-            continue  # 不存在的键直接跳过，别让 dotenv 的返回值记账
-        try:
-            unset_key(str(write_path), key, quote_mode="never", encoding="utf-8", **kwargs)
-        except Exception:
-            continue
-    return len(before - set(_all_keys(write_path)))
+    with _file_lock(write_path):
+        before = set(_all_keys(write_path))
+        to_remove = []
+        seen = set()
+        for key in keys:
+            if key in before and key not in seen:
+                seen.add(key)
+                to_remove.append(key)
+        if not to_remove:
+            _lock_down(write_path)
+            return 0
+        _lock_down(write_path)
+        _backup(write_path)
+        _atomic_unset(write_path, target, to_remove)
+        _lock_down(write_path)
+        return len(before - set(_all_keys(write_path)))
 
 
 # ---------------------------------------------------------------------------

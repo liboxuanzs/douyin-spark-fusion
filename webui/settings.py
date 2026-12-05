@@ -588,10 +588,16 @@ def problems(env_map: Dict[str, Any]) -> List[Dict[str, str]]:
     return found
 
 
-def form_state(env_map: Dict[str, Any]) -> List[Dict[str, Any]]:
+def form_state(
+    env_map: Dict[str, Any],
+    *,
+    problem_items: Optional[List[Dict[str, str]]] = None,
+) -> List[Dict[str, Any]]:
     """给模板用的可改项列表（值取自 ``.env`` 原文，不是加工过的展示值）。"""
     rows: List[Dict[str, Any]] = []
-    bad_keys = {item["key"] for item in problems(env_map)}
+    if problem_items is None:
+        problem_items = problems(env_map)
+    bad_keys = {item["key"] for item in problem_items}
     for item in SETTINGS:
         raw = _text(env_map.get(item.key))
         value = masked_view(item, raw)

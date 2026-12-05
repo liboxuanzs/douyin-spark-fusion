@@ -191,13 +191,9 @@ def read_map(path=None) -> dict:
     return {str(key): str(value) for key, value in values.items() if value is not None}
 
 
-def read_tasks(path=None) -> list:
-    """读 TASKS。坏 JSON 直接抛 ValueError —— 面板要把它显示出来，不能默默当空。"""
-    target = env_path(path)
-    if not target.exists():
-        return []
-    raw = dotenv_values(target).get("TASKS") or ""
-    text = str(raw).strip()
+def parse_tasks(raw: Any) -> list:
+    """把 `TASKS` 原文解析成列表；坏 JSON 直接抛 ValueError。"""
+    text = str(raw or "").strip()
     if not text:
         return []
     try:
@@ -207,6 +203,14 @@ def read_tasks(path=None) -> list:
     if not isinstance(tasks, list):
         raise ValueError("TASKS 必须是 JSON 数组")
     return [task for task in tasks if isinstance(task, dict)]
+
+
+def read_tasks(path=None) -> list:
+    """读 TASKS。坏 JSON 直接抛 ValueError —— 面板要把它显示出来，不能默默当空。"""
+    target = env_path(path)
+    if not target.exists():
+        return []
+    return parse_tasks(dotenv_values(target).get("TASKS") or "")
 
 
 def task_for(unique_id, path=None):
@@ -459,6 +463,49 @@ def _write_kwargs(target: Path) -> dict:
     return {_FOLLOW_SYMLINKS: True} if _is_symlink(target) else {}
 
 
+def _atomic_batch(
+    target: Path,
+    *,
+    sets: Optional[Dict[str, str]] = None,
+    quoted_sets: Optional[Dict[str, str]] = None,
+    unsets: Optional[Sequence[str]] = None,
+) -> None:
+    """把多键更新/删除集中在一个同目录临时文件里做完，再一次性 ``os.replace``。
+
+    这样无论中途发生 I/O 错误还是 dotenv 异常，真实 `.env` 要么整批生效、要么一字节不动。
+    """
+    import shutil
+    import tempfile
+
+    problem = symlink_write_problem(target)
+    if problem:
+        raise EnvWriteRefused(problem)
+    dest = Path(os.path.realpath(str(target))) if _is_symlink(target) else target
+    _sweep_env_tmp(target)
+    fd, tmp_raw = tempfile.mkstemp(prefix=".tmp_", dir=str(dest.parent))
+    os.close(fd)
+    temp = Path(tmp_raw)
+    try:
+        shutil.copy2(str(dest), str(temp))
+        _lock_down(temp)
+        for key, value in (sets or {}).items():
+            set_key(str(temp), key, value, quote_mode="never", encoding="utf-8")
+        for key, value in (quoted_sets or {}).items():
+            set_key(str(temp), key, value, quote_mode="always", encoding="utf-8")
+        for key in (unsets or ()):
+            unset_key(str(temp), key, quote_mode="never", encoding="utf-8")
+        _lock_down(temp)
+        os.replace(str(temp), str(dest))
+    except BaseException:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
+    finally:
+        _sweep_env_tmp(target)
+
+
 def _set_key(target: Path, key: str, value: str) -> None:
     # quote_mode="never"：与 .env.example 一致不加引号；加了引号反而会让
     # JSON 值里的转义在别处被二次解释（Docker env_file / unicode_escape 都会踩）。
@@ -532,8 +579,7 @@ def update_settings(values, *, path=None) -> dict:
             return {"ok": False, "error": f"{key} 的值{reason}", "changed": {}}
 
     saved = backup(target)
-    for key, value in changed.items():
-        _set_key(target, key, value)
+    _atomic_batch(target, sets=changed)
     _lock_down(target)
     return {
         "ok": True,
@@ -625,8 +671,7 @@ def set_webui_password(password_value, *, store=PASSWORD_MODE_PLAIN, path=None) 
         }
 
     saved = backup(target)
-    for key in changed:
-        _set_key_quoted(target, key, wanted[key])
+    _atomic_batch(target, quoted_sets={key: wanted[key] for key in changed})
     _lock_down(target)
     return {
         "ok": True,
@@ -1220,12 +1265,17 @@ def remove_account(unique_id, *, keep_cookie=False, path=None) -> dict:
         }
 
     saved = backup(target)
-    _set_key(target, "TASKS", json.dumps(left, ensure_ascii=False, separators=(",", ":")))
+    unsets = []
     if not keep_cookie:
         try:
-            _unset_key(target, cookie_utils.env_key_for(uid))
+            unsets.append(cookie_utils.env_key_for(uid))
         except Exception:                                        # noqa: BLE001
             pass
+    _atomic_batch(
+        target,
+        sets={"TASKS": json.dumps(left, ensure_ascii=False, separators=(",", ":"))},
+        unsets=unsets,
+    )
     _lock_down(target)
     return {"ok": True, "path": str(target), "backup": saved,
             "message": f"已移除 {uid}" + ("（保留了 Cookie）" if keep_cookie else "（连同 Cookie 一起删除）")}

@@ -18,6 +18,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -1234,37 +1235,31 @@ class ConfigSnapshot:
 #: `get_config()` / `get_userData()` 两份模块缓存。文件没变就没有任何东西需要重载
 #: （2026-10-17 前端审计：这是 10 秒轮询里最大的一笔白工）。
 _ENV_REFRESH_KEY: Optional[Tuple[int, int]] = None
+_REFRESH_ENV_LOCK = threading.Lock()
 
 
 def refresh_env(*, force: bool = False) -> bool:
     """让"改了 `.env` 就生效"在常驻进程里成立（见 `utils.config.reload_env`）。
 
     `force=True` 时无条件重读（写盘之后的路径用它，别依赖 mtime 的精度）。
-
-    没有这一步就会出现这样一幕：用户在 `.env` 里填好真实 `TASKS` /
-    `COOKIES_<uid>`，回到面板点"立即运行" —— 跑的还是进程启动那一刻的
-    旧值（`get_config()` / `get_userData()` 是首次调用即冻结的模块级快照），
-    面板上也还列着旧账号，看起来就是"配置改了没用"。
-
-    每请求调一次的成本 = 读一个小文件 + 清两个缓存，可以忽略。
-    任何异常都吞掉：读不到配置只该让页面显示旧值，不该整页 500。
     """
     global _ENV_REFRESH_KEY
     try:
         from utils.config import reload_env  # 函数内 import：import 期不产生副作用
     except Exception:
         return False
-    if not force:
-        key = _env_refresh_key()
-        if key is not None and key == _ENV_REFRESH_KEY:
-            return True
-    try:
-        ok = bool(reload_env())
-    except Exception:
-        return False
-    if ok:
-        _ENV_REFRESH_KEY = _env_refresh_key()
-    return ok
+    with _REFRESH_ENV_LOCK:
+        if not force:
+            key = _env_refresh_key()
+            if key is not None and key == _ENV_REFRESH_KEY:
+                return True
+        try:
+            ok = bool(reload_env())
+        except Exception:
+            return False
+        if ok:
+            _ENV_REFRESH_KEY = _env_refresh_key()
+        return ok
 
 
 def _env_refresh_key():
@@ -1343,6 +1338,7 @@ def _parse_delay(text: str) -> str:
 # 30 秒的滞后对"定时器有没有在跑"这件事完全够用。
 ACTIVE_CACHE_SECONDS = 30
 _ACTIVE_CACHE: Dict[str, Any] = {"unit": "", "at": 0.0, "state": ""}
+_ACTIVE_CACHE_LOCK = threading.Lock()
 
 
 def timer_active_state(
@@ -1350,20 +1346,12 @@ def timer_active_state(
     *,
     timeout: float = 1.5,
 ) -> str:
-    """timer 在 systemd 里的**运行态**（active/inactive/failed/…），拿不到就 ""。
-
-    ``timer_state()`` 只看文件系统（`timers.target.wants/` 的软链接），所以
-    "enabled 但被 stop 过 / failed" 在面板上跟正常一样。这里补一次只读查询：
-
-    * 只用 ``systemctl is-active``（任何用户都能查，不需要 root/dbus 权限）；
-    * 超时 1.5 秒、任何异常都咽掉返回 ""（开发机、容器里没有 systemd 时
-      面板照常渲染，只是不显示这一条）；
-    * 结果缓存 ``ACTIVE_CACHE_SECONDS`` 秒，避免首页轮询反复 fork。
-    """
+    """timer 在 systemd 里的**运行态**（active/inactive/failed/…），拿不到就 ""。"""
     unit = _text(name) or "douyin-spark-fusion-daily.timer"
     now = time.monotonic()
-    if _ACTIVE_CACHE["unit"] == unit and now - _ACTIVE_CACHE["at"] < ACTIVE_CACHE_SECONDS:
-        return _ACTIVE_CACHE["state"]
+    with _ACTIVE_CACHE_LOCK:
+        if _ACTIVE_CACHE["unit"] == unit and now - _ACTIVE_CACHE["at"] < ACTIVE_CACHE_SECONDS:
+            return _ACTIVE_CACHE["state"]
     state = ""
     try:
         done = subprocess.run(
@@ -1378,7 +1366,8 @@ def timer_active_state(
             state = candidate
     except (OSError, subprocess.SubprocessError):        # pragma: no cover - 平台差异
         state = ""
-    _ACTIVE_CACHE.update({"unit": unit, "at": now, "state": state})
+    with _ACTIVE_CACHE_LOCK:
+        _ACTIVE_CACHE.update({"unit": unit, "at": time.monotonic(), "state": state})
     return state
 
 

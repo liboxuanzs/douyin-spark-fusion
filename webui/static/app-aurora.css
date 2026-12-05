@@ -1777,11 +1777,14 @@ html[data-theme="light"] .logs-code {
 
 .account-card[data-account-state="healthy"]::before { background: var(--success); box-shadow: 0 0 16px var(--success); }
 .account-card[data-account-state="attention"]::before { background: var(--danger); box-shadow: 0 0 18px var(--danger); }
+.account-card[data-account-state="paused"]::before,
 .account-card[data-account-state="blocked"]::before { background: var(--warning); box-shadow: 0 0 18px var(--warning); }
+.account-card[data-account-state="pending"]::before,
 .account-card[data-account-state="idle"]::before,
 .account-card[data-account-state="orphan"]::before { background: var(--info); box-shadow: 0 0 16px var(--info); }
 
 .account-card[data-account-state="attention"] { border-color: rgba(251, 113, 133, 0.3); }
+.account-card[data-account-state="paused"],
 .account-card[data-account-state="blocked"] { border-color: rgba(251, 191, 36, 0.28); }
 
 /* 停用账号（TASKS[].enabled=false）：不是故障，别用报警色。状态点转灰、边线变虚线，
@@ -2191,7 +2194,10 @@ input.time-input { width: 118px; flex: 0 0 auto; text-align: center; font-varian
 
 .account-console.state-healthy { border-color: rgba(52, 211, 153, 0.26); }
 .account-console.state-attention { border-color: rgba(251, 113, 133, 0.3); }
+.account-console.state-paused,
 .account-console.state-blocked { border-color: rgba(251, 191, 36, 0.28); }
+.account-console.state-pending,
+.account-console.state-stopped,
 .account-console.state-idle,
 .account-console.state-orphan { border-color: var(--line); }
 
@@ -4538,6 +4544,7 @@ html[data-skin="aurora"] .account-card:hover {
 }
 html[data-skin="aurora"] .account-card[data-account-state]::before { box-shadow: none; }
 html[data-skin="aurora"] .account-card[data-account-state="attention"],
+html[data-skin="aurora"] .account-card[data-account-state="paused"],
 html[data-skin="aurora"] .account-card[data-account-state="blocked"] { border-color: var(--stroke); }
 
 html[data-skin="aurora"] :where(.account-avatar) {
@@ -4875,6 +4882,7 @@ html[data-theme="light"][data-skin="aurora"] .logs-code {
 html[data-theme="light"][data-skin="aurora"] .progress-track { background: rgba(21, 28, 56, 0.09); }
 html[data-theme="light"][data-skin="aurora"] .confirm-dialog { background: #ffffff; }
 html[data-theme="light"][data-skin="aurora"] .account-card[data-account-state="attention"],
+html[data-theme="light"][data-skin="aurora"] .account-card[data-account-state="paused"],
 html[data-theme="light"][data-skin="aurora"] .account-card[data-account-state="blocked"] {
   border-color: rgba(21, 28, 56, 0.09);
 }

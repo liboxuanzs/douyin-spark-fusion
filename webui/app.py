@@ -45,6 +45,7 @@ from fastapi import FastAPI, Form, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
 
 from webui import auth, config, envfile, logtail, password, settings, store, viewmodel
 from core import maintenance
@@ -91,6 +92,8 @@ BROWSER_MISSING_HINT = (
 BROWSER_MODULES = ("cloakbrowser", "playwright")
 
 _RUN_THREADS: List[threading.Thread] = []
+_RUN_START_LOCK = threading.Lock()
+_PROXY_STATE_LOCK = threading.Lock()
 #: 面板触发的那一轮的结局（run_id → run_once 的返回值）。
 #: 后端线程出事时，页面上至少还能查到"这一轮到底怎么了"。
 _RUN_RESULTS: Dict[str, Dict[str, Any]] = {}
@@ -159,17 +162,12 @@ def build_context(
     lines: int = logtail.DEFAULT_LINES,
     selected_run_id: str = "",
     per_account_records: bool = True,
+    *,
+    include_logs: bool = True,
+    include_forms: bool = True,
 ) -> Dict[str, Any]:
-    """一次请求内把所有只读数据装好（运行记录只读一遍，避免重复 IO）。
-
-    ``per_account_records``：账号卡是否各取各的最近一轮。总览页要（每个账号有自己的
-    发送时间，"全局最近一轮"里通常只有一两个账号，拿它当所有账号的成绩会谎报"待发送"）；
-    运行记录页不要 —— 那一页讲的就是"选中的那一轮"，必须所有账号共用同一条记录。
-    """
+    """一次请求内把所有只读数据装好（运行记录只读一遍，避免重复 IO）。"""
     tz = config.load_timezone()
-    # 运行记录读**整段尾部**（默认只留最近 20 轮给页面），因为火花连续天数必须看到更早的日子：
-    # 只拿最近 20 轮算出来的"连续 10 天"其实是"运行记录只给到 10 天前"—— 数字偏小，断签还可能
-    # 整个落在窗口外看不见。归一化仍然只做最近 MAX_RECORDS 条（记录页只显示这些）。
     ledger = store.read_ledger(limit=0)
     records = [store.normalize_run(raw, tz) for raw in ledger.records[: store.MAX_RECORDS]]
     accounts = store.account_snapshots(records)
@@ -178,7 +176,10 @@ def build_context(
     cfg = store.config_snapshot()
 
     last = records[0] if records else None
-    tail = logtail.read_tail_with_fallback(config.log_file_candidates(), lines)
+    if include_logs:
+        tail = logtail.read_tail_with_fallback(config.log_file_candidates(), lines)
+    else:
+        tail = logtail.LogTail(path=str(config.log_file()), requested=lines)
     tz_name = config.default_timezone()
     next_run = config.next_run_at()
     # 有定时任务时 timer 的心跳说明不了任何事，面板要显示的是"下一个发出去的账号"。
@@ -250,8 +251,10 @@ def build_context(
             "面板日志": tail.path,
         },
     )
+    # 一次请求内只解析一遍 .env 原文，传给 login_view / config_form 复用
+    env_map = envfile.read_map()
     # 扫码登录那一段是面板自己的状态（浏览器会话），不属于运行记录视图
-    view["login"] = login_view()
+    view["login"] = login_view(env_map=env_map)
     # 账号卡要把"目标好友勾选"一起带上：同一批账号在页面上只出现一次
     view["account_cards"] = merge_account_rows(
         view["accounts"],
@@ -259,14 +262,17 @@ def build_context(
         cfg=cfg,
         proxy_state=proxy_state,
     )
-    # 可改的运行配置：值取自 .env **原文**（不是 cfg 里加工过的展示值），
-    # 并且把"现在就写错了"的键标出来（那些值 next run 会让 get_config() 抛异常）。
-    env_map = envfile.read_map()
-    view["config_form"] = settings.form_state(env_map)
-    view["config_problems"] = settings.problems(env_map)
-    view["config_editable"] = len(view["config_form"])
-    # 面板自己的访问口令：只说"现在是什么形式"，绝不回显口令值（见 password_panel_state）。
-    view["password_panel"] = password_panel_state()
+    if include_forms:
+        cfg_problems = settings.problems(env_map)
+        view["config_form"] = settings.form_state(env_map, problem_items=cfg_problems)
+        view["config_problems"] = cfg_problems
+        view["config_editable"] = len(view["config_form"])
+        view["password_panel"] = password_panel_state()
+    else:
+        view["config_form"] = []
+        view["config_problems"] = []
+        view["config_editable"] = 0
+        view["password_panel"] = {}
 
     return {
         "now_iso": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -1063,12 +1069,17 @@ def view_context(
     lines: int = logtail.DEFAULT_LINES,
     selected_run_id: str = "",
     per_account_records: bool = True,
+    *,
+    include_logs: bool = True,
+    include_forms: bool = True,
 ) -> Dict[str, Any]:
     """页面路由共用的上下文：只读数据 + 登录名 + flash。"""
     context = build_context(
         lines=lines,
         selected_run_id=selected_run_id,
         per_account_records=per_account_records,
+        include_logs=include_logs,
+        include_forms=include_forms,
     )
     user = current_user(request)
     context["user"] = user
@@ -1508,7 +1519,7 @@ def _target_labels(unique_id: str) -> List[str]:
     return [store.target_label(item) for item in (task.get("targets") or [])]
 
 
-def login_view() -> Dict[str, Any]:
+def login_view(*, env_map: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """面板「账号与扫码登录」那一段要的全部数据（只读）。"""
     session = _latest_session()
     if session is None:
@@ -1540,12 +1551,14 @@ def login_view() -> Dict[str, Any]:
         with _LOGIN_LOCK:
             snap["id"] = _LOGIN_LATEST
 
+    if env_map is None:
+        env_map = envfile.read_map()
     try:
-        tasks = envfile.read_tasks()
+        tasks = envfile.parse_tasks(env_map.get("TASKS") or "")
         tasks_error = ""
     except ValueError as exc:
         tasks, tasks_error = [], str(exc)
-    keys = set(envfile.read_keys())
+    keys = set(env_map)
     _, friend_session = _latest_friend_session()
     scan_active = bool(friend_session is not None and friend_session.snapshot().get("active"))
     scan_owner = str(friend_session.snapshot().get("owner") or "") if friend_session else ""
@@ -1755,13 +1768,21 @@ def start_login_session(
         return {"ok": False, "error": busy_error}
     global _LOGIN_LATEST
     with _LOGIN_LOCK:
+        prev_latest = _LOGIN_LATEST
         _LOGIN_LATEST = session_id
+
+    def _rollback_login_claim() -> None:
+        global _LOGIN_LATEST
+        with _LOGIN_LOCK:
+            _LOGIN_SESSIONS.pop(session_id, None)
+            if _LOGIN_LATEST == session_id:
+                _LOGIN_LATEST = prev_latest
 
     try:
         # 占位自己占着 profile，所以查"资料目录被占"时要跳过它自己。
         occupied = _profile_in_use(profile, skip_login=session_id)
         if occupied:
-            _drop_claim(_LOGIN_SESSIONS, _LOGIN_LOCK, session_id)
+            _rollback_login_claim()
             return {
                 "ok": False,
                 "error": f"{occupied}（同一个浏览器资料目录只能开一个），先等它结束再来",
@@ -1770,9 +1791,6 @@ def start_login_session(
         try:
             ttl = float(os.getenv("QR_LOGIN_TTL_SECONDS", "") or qr_login.DEFAULT_TTL_SECONDS)
             if math.isnan(ttl) or math.isinf(ttl) or ttl <= 0:
-                # 裸 float 能过 `1e999`（= inf）和 `nan`，而这两个值拿去当会话 TTL
-                # 会让"什么时候回收这个会话"永远算不出来 —— 面板上表现为会话不回收
-                # 或立刻过期。写成垃圾值就回落默认，别让它变成 500。
                 raise ValueError(f"不是有限正数：{ttl!r}")
         except (TypeError, ValueError):
             ttl = qr_login.DEFAULT_TTL_SECONDS
@@ -1786,8 +1804,8 @@ def start_login_session(
                 on_success=on_success,
             )
         except Exception as exc:  # noqa: BLE001
-            # 启动失败：把占位撤掉再报错，否则这个账号会一直显示"正在进行"。
-            _drop_claim(_LOGIN_SESSIONS, _LOGIN_LOCK, session_id)
+            # 启动失败：把占位撤掉再报错，并恢复之前的 _LOGIN_LATEST
+            _rollback_login_claim()
             _log(f"启动扫码登录失败，已撤回占位：session={session_id} profile={profile}")
             return {"ok": False, "error": f"启动扫码登录失败：{type(exc).__name__}: {exc}"}
 
@@ -1798,8 +1816,7 @@ def start_login_session(
                 # 继续拦着后来的人，直到这次登录真的结束。
                 _LOGIN_SESSIONS[session_id] = session
         if not still_ours:
-            # 占位已经被撤（用户点了取消，或等待超时被判卡死）—— 刚起来的浏览器
-            # 必须关掉，否则就是"没人看着的 Chromium 抓着资料目录"。
+            # 占位已经被撤（用户点了取消，或等待超时被判卡死）—— 关掉刚起来的浏览器。
             try:
                 session.cancel()
             except Exception:  # noqa: BLE001
@@ -1812,7 +1829,7 @@ def start_login_session(
             }
     except Exception:
         # 兜底：任何没预料到的异常都不能让占位留在表里（"永远忙"的假状态）。
-        _drop_claim(_LOGIN_SESSIONS, _LOGIN_LOCK, session_id)
+        _rollback_login_claim()
         raise
 
     _forget_old_sessions()
@@ -2108,13 +2125,21 @@ def start_friend_scan(*, unique_id: str = "", fingerprint: str = "",
         return {"ok": False, "error": busy_error}
     global _FRIEND_LATEST
     with _FRIEND_LOCK:
+        prev_latest = _FRIEND_LATEST
         _FRIEND_LATEST = session_id
+
+    def _rollback_friend_claim() -> None:
+        global _FRIEND_LATEST
+        with _FRIEND_LOCK:
+            _FRIEND_SESSIONS.pop(session_id, None)
+            if _FRIEND_LATEST == session_id:
+                _FRIEND_LATEST = prev_latest
 
     try:
         # 占位自己占着 profile，所以查"资料目录被占"时要跳过它自己。
         occupied = _profile_in_use(profile, skip_friend=session_id)
         if occupied:
-            _drop_claim(_FRIEND_SESSIONS, _FRIEND_LOCK, session_id)
+            _rollback_friend_claim()
             return {
                 "ok": False,
                 "error": f"{occupied}（同一个浏览器资料目录只能开一个），先等它结束再来",
@@ -2137,8 +2162,8 @@ def start_friend_scan(*, unique_id: str = "", fingerprint: str = "",
                 owner=str(unique_id or ""),
             )
         except Exception as exc:  # noqa: BLE001
-            # 启动失败：撤占位再报错，不能让这个账号一直显示"正在读取"。
-            _drop_claim(_FRIEND_SESSIONS, _FRIEND_LOCK, session_id)
+            # 启动失败：撤占位再报错，并恢复之前的 _FRIEND_LATEST
+            _rollback_friend_claim()
             _log(f"启动好友列表读取失败，已撤回占位：session={session_id} profile={profile}")
             return {"ok": False, "error": f"启动好友列表读取失败：{type(exc).__name__}: {exc}"}
 
@@ -2161,7 +2186,7 @@ def start_friend_scan(*, unique_id: str = "", fingerprint: str = "",
             }
     except Exception:
         # 兜底：任何没预料到的异常都不能让占位留在表里（"永远忙"的假状态）。
-        _drop_claim(_FRIEND_SESSIONS, _FRIEND_LOCK, session_id)
+        _rollback_friend_claim()
         raise
 
     _forget_old_friend_sessions()
@@ -2403,7 +2428,7 @@ def create_app() -> FastAPI:
         """B 的 ``static/app.js`` 每 10 秒轮询这个地址，键名不能改。"""
         if current_user(request) is None:
             return JSONResponse({"ok": False, "error": "未登录"}, status_code=401)
-        context = build_context()
+        context = build_context(include_logs=False, include_forms=False)
         payload = viewmodel.overview_payload(
             context["view"], now_iso=context["now_iso"], tz=context["tz"]
         )
@@ -2439,7 +2464,9 @@ def create_app() -> FastAPI:
             return blocked
         lines = logtail.clamp_lines(request.query_params.get("lines"))
         return templates.TemplateResponse(
-            request=request, name="logs.html", context=view_context(request, lines=lines)
+            request=request,
+            name="logs.html",
+            context=view_context(request, lines=lines, include_forms=False),
         )
 
     @app.get("/ops/log-tail", response_class=HTMLResponse)
@@ -2556,24 +2583,20 @@ def create_app() -> FastAPI:
         except Exception as exc:
             return fail(f"导入 core.tasks 时出错：{type(exc).__name__}: {exc}", 503)
 
-        # 同一进程里只允许一条「立即运行」的线程。`read_lock()` 拦不住连点：
-        # core 的锁是在 jitter 等待**之后**才 `RunLock.acquire()` 的（先 sleep 再抢锁），
-        # 那段空窗里锁文件还不存在 → 第二次点击照样起第二条线程，它随后被
-        # `RunLocked` 跳过，往运行记录里补一条 `accounts=[]` 的空轮，把面板的
-        # 「最新一轮」顶成"什么都没干"（2026-10 审计：事故②⑦）。
-        for thread in list(_RUN_THREADS):
-            if thread.is_alive():
-                message = "上一轮「立即运行」还没结束（同一个进程里只跑一轮），等它收尾再点"
-                if as_html:
-                    return redirect_with(request, path="/", error=message)
-                return JSONResponse({"started": False, "error": message},
-                                    status_code=409)
+        # 同一进程里只允许一条「立即运行」的线程：检查与启动必须在同一把锁内完成。
+        with _RUN_START_LOCK:
+            for thread in list(_RUN_THREADS):
+                if thread.is_alive():
+                    message = "上一轮「立即运行」还没结束（同一个进程里只跑一轮），等它收尾再点"
+                    if as_html:
+                        return redirect_with(request, path="/", error=message)
+                    return JSONResponse({"started": False, "error": message},
+                                        status_code=409)
 
-        run_id = new_run_id()
-        # 这里**故意不写运行锁**：锁由 core.runTasks 自己用 O_EXCL 原子建，它才是
-        # 唯一的持锁者。webui 若先写一把，runTasks 会把自己人当外人 →
-        # [IM] ⛔ 已有一轮任务在运行 —— 本轮跳过，页面上"立即运行"永远试运行。
-        start_run_thread(level, run_id)
+            run_id = new_run_id()
+            # 这里**故意不写运行锁**：锁由 core.runTasks 自己用 O_EXCL 原子建，它才是
+            # 唯一的持锁者。
+            start_run_thread(level, run_id)
         _log(f"手动触发一轮任务：run_id={run_id} dry_run={level}")
         if as_html:
             return redirect_with(request, path="/", started=run_id, dry_run=level)
@@ -3146,21 +3169,22 @@ def create_app() -> FastAPI:
         effective = own or global_proxy
 
         result = proxy_mod.check(effective)
-        state = proxy_mod.read_state()
-        accounts = state.get("accounts") if isinstance(state.get("accounts"), dict) else {}
-        previous = accounts.get(uid) if isinstance(accounts.get(uid), dict) else {}
-        changed = bool(previous.get("ip")) and previous.get("ip") != result.get("ip")
         at = iso(now())
         at_text = store.fmt_stamp(at)
-        accounts[uid] = {
-            "ip": result.get("ip") or "",
-            "at": at,
-            "via": result.get("via") or "",
-            "ok": bool(result.get("ok")),
-            "error": str(result.get("error") or "")[:200],
-        }
-        state["accounts"] = accounts
-        proxy_mod.write_state(state)
+        with _PROXY_STATE_LOCK:
+            state = proxy_mod.read_state()
+            accounts = state.get("accounts") if isinstance(state.get("accounts"), dict) else {}
+            previous = accounts.get(uid) if isinstance(accounts.get(uid), dict) else {}
+            changed = bool(previous.get("ip")) and previous.get("ip") != result.get("ip")
+            accounts[uid] = {
+                "ip": result.get("ip") or "",
+                "at": at,
+                "via": result.get("via") or "",
+                "ok": bool(result.get("ok")),
+                "error": str(result.get("error") or "")[:200],
+            }
+            state["accounts"] = accounts
+            proxy_mod.write_state(state)
 
         if result.get("ok"):
             text = f"出口 {result.get('ip')}（{result.get('via')}，{at_text}）"
@@ -3284,24 +3308,24 @@ def create_app() -> FastAPI:
             return JSONResponse({"ok": False, "error": "跨站请求被拒绝"}, status_code=403)
 
         form = await request.form()
-        env_map = envfile.read_map()
-        # 只认识 `cfg_<白名单键>`：表单里混进别的名字（TASKS / COOKIES_* / 路径）
-        # 一律忽略 —— 那些各有自己的入口与校验，不该从"运行配置"这个口子进来。
-        submitted = {
-            key: str(form.get(f"cfg_{key}") or "")
-            for key in settings.BY_KEY
-            if f"cfg_{key}" in form
-        }
-        prepared = settings.collect(submitted, env_map)
-        result = settings.apply(prepared)
-        # `store.refresh_env()` 会重读 .env、把新值灌进本进程的 os.environ（`config.load()`
-        # 读到的东西）。文件写成功但它失败是可能的（读权限、编码、并发改坏），
-        # 而失败时页面**不能**说"已重读" —— 那会让用户以为新配置已经在跑，
-        # 实际还在用旧值，直到重启面板。返回值以前被丢掉了，这里必须留着。
-        reloaded = False
-        if result.get("ok"):
-            reloaded = _reload_after_env_write()
-        result["env_reloaded"] = reloaded
+
+        def _apply_config() -> Dict[str, Any]:
+            env_map = envfile.read_map()
+            submitted = {
+                key: str(form.get(f"cfg_{key}") or "")
+                for key in settings.BY_KEY
+                if f"cfg_{key}" in form
+            }
+            prepared = settings.collect(submitted, env_map)
+            applied = settings.apply(prepared)
+            reloaded = False
+            if applied.get("ok"):
+                reloaded = _reload_after_env_write()
+            applied["env_reloaded"] = reloaded
+            return applied
+
+        result = await run_in_threadpool(_apply_config)
+        reloaded = bool(result.get("env_reloaded"))
         changed = result.get("changed") or {}
 
         def _masked_changed_text(key: str, value: Any) -> str:
@@ -3411,37 +3435,53 @@ def create_app() -> FastAPI:
                 return redirect_with(request, path="/", anchor="password-panel", error=message)
             return JSONResponse({"ok": False, "error": message}, status_code=status, headers=headers)
 
-        wait = _login_wait_left(request)
-        if wait > 0:
-            seconds = int(wait) + 1
-            return fail(
-                f"当前口令连续输错，请 {seconds} 秒后再试",
-                status=429,
-                headers={"Retry-After": str(seconds)},
-            )
-        global_wait = _login_global_wait_left()
-        if global_wait > 0:
-            seconds = int(global_wait) + 1
-            return fail(
-                f"最近一分钟口令输错的次数太多，请 {seconds} 秒后再试",
-                status=429,
-                headers={"Retry-After": str(seconds)},
-            )
+        def _apply_password() -> Dict[str, Any]:
+            wait = _login_wait_left(request)
+            if wait > 0:
+                seconds = int(wait) + 1
+                return {
+                    "fail": True,
+                    "message": f"当前口令连续输错，请 {seconds} 秒后再试",
+                    "status": 429,
+                    "headers": {"Retry-After": str(seconds)},
+                }
+            global_wait = _login_global_wait_left()
+            if global_wait > 0:
+                seconds = int(global_wait) + 1
+                return {
+                    "fail": True,
+                    "message": f"最近一分钟口令输错的次数太多，请 {seconds} 秒后再试",
+                    "status": 429,
+                    "headers": {"Retry-After": str(seconds)},
+                }
+            if not _check_password(current):
+                _note_login_fail(request)
+                return {"fail": True, "message": "当前口令不正确", "status": 400}
+            _clear_login_fail(request)
+            if fresh != confirm:
+                return {"fail": True, "message": "两次输入的新口令不一样", "status": 400}
+            problem = password.validate_new_password(fresh)
+            if problem:
+                return {"fail": True, "message": problem, "status": 400}
 
-        if not _check_password(current):
-            _note_login_fail(request)
-            return fail("当前口令不正确")
-        _clear_login_fail(request)
-        if fresh != confirm:
-            return fail("两次输入的新口令不一样")
-        problem = password.validate_new_password(fresh)
-        if problem:
-            return fail(problem)
+            saved_res = envfile.set_webui_password(fresh, store=store_mode)
+            if not saved_res.get("ok"):
+                return {
+                    "fail": True,
+                    "message": saved_res.get("error") or "写 .env 失败",
+                    "status": 400,
+                }
+            _reload_after_env_write()        # 重读失败不该把"已写盘"说成失败
+            return {"fail": False, "result": saved_res}
 
-        result = envfile.set_webui_password(fresh, store=store_mode)
-        if not result.get("ok"):
-            return fail(result.get("error") or "写 .env 失败")
-        _reload_after_env_write()        # 重读失败不该把"已写盘"说成失败
+        outcome = await run_in_threadpool(_apply_password)
+        if outcome.get("fail"):
+            return fail(
+                outcome["message"],
+                status=int(outcome.get("status") or 400),
+                headers=outcome.get("headers"),
+            )
+        result = outcome["result"]
 
         changed = result.get("changed") or []
         mode = result.get("mode") or envfile.PASSWORD_MODE_PLAIN

@@ -41,11 +41,11 @@
         <span class="toggle-track"></span>
         <span>自动刷新</span>
       </label>
-      <input type="search" id="logs-filter" placeholder="只看包含…的行（关键词 / 账号 / 会话）">
+      <input type="search" id="logs-filter" placeholder="只看包含…的行（关键词 / 账号 / 会话）" aria-label="过滤日志行">
       <div class="logs-level-filters" role="group" aria-label="日志级别过滤">
-        <button type="button" class="button button-quiet logs-level-btn active" data-logs-level="all">全部</button>
-        <button type="button" class="button button-quiet logs-level-btn" data-logs-level="warn">警告+</button>
-        <button type="button" class="button button-quiet logs-level-btn" data-logs-level="error">仅错误</button>
+        <button type="button" class="button button-quiet logs-level-btn active" data-logs-level="all" aria-pressed="true">全部</button>
+        <button type="button" class="button button-quiet logs-level-btn" data-logs-level="warn" aria-pressed="false">警告+</button>
+        <button type="button" class="button button-quiet logs-level-btn" data-logs-level="error" aria-pressed="false">仅错误</button>
       </div>
       <button type="button" class="button button-quiet" id="logs-refresh-btn">
         <i data-lucide="refresh-cw"></i><span>刷新</span>
@@ -63,7 +63,7 @@
     <div class="logs-toolbar__status">
       <span class="logs-meta">
         <span class="dot" id="logs-live-dot"></span>
-        <span id="logs-status-text">最近更新：刚刚</span>
+        <span id="logs-status-text" aria-live="polite">最近更新：刚刚</span>
       </span>
       <span class="logs-meta">
         <span class="dot"></span>
@@ -109,6 +109,7 @@
     const copyBtn = document.getElementById("logs-copy-btn");
     const levelBtns = [...document.querySelectorAll("[data-logs-level]")];
     let timer = null;
+    let inflight = false;
     let activeLevel = "all";
     let rawText = (codeEl && codeEl.textContent) || "";
 
@@ -143,7 +144,9 @@
     };
 
     const renderBody = (text) => {
-      rawText = text || "";
+      const nextText = text || "";
+      if (nextText === rawText && codeEl && codeEl.textContent) return;
+      rawText = nextText;
       const has = !!(rawText && rawText.trim());
       if (codeEl) codeEl.style.display = has ? "" : "none";
       if (emptyEl) emptyEl.style.display = has ? "none" : "";
@@ -156,34 +159,6 @@
       return `/ops/log-tail${lines ? `?lines=${encodeURIComponent(lines)}` : ""}`;
     };
 
-    const refresh = async () => {
-      try {
-        const res = await fetch(tailUrl(), {
-          credentials: "same-origin",
-          headers: { Accept: "text/html" },
-          cache: "no-store",
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const html = await res.text();
-        const doc = new DOMParser().parseFromString(html, "text/html");
-        const body = doc.getElementById("log-body");
-        if (!body) {
-          // 会话过期时 `/ops/log-tail` 是 303 跳 /login，fetch 自动跟随拿到登录页
-          // （`res.ok` 为真）—— 老代码会把日志清空并报"刷新成功"（2026-10-17 前端审计）。
-          throw new Error("登录已过期（请重新登录）");
-        }
-        renderBody(body.textContent);
-        if (statusEl) statusEl.textContent = fmtTime();
-      } catch (err) {
-        if (statusEl) statusEl.textContent = `刷新失败：${err.message}`;
-      }
-    };
-
-    const refreshIfVisible = () => {
-      // 手机上开着自动刷新后切走/锁屏时，没必要每 5 秒拉一次 512KB 日志尾部。
-      if (document.visibilityState === "visible") refresh();
-    };
-
     const setLive = (on) => {
       if (liveDot) liveDot.classList.toggle("live", on);
       if (timer) { clearInterval(timer); timer = null; }
@@ -193,6 +168,45 @@
       }
     };
 
+    const refresh = async () => {
+      if (inflight) return;
+      inflight = true;
+      try {
+        const res = await fetch(tailUrl(), {
+          credentials: "same-origin",
+          headers: { Accept: "text/html" },
+          cache: "no-store",
+        });
+        if (res.status === 401) {
+          if (toggle) toggle.checked = false;
+          setLive(false);
+          throw new Error("登录已过期（请重新登录）");
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const html = await res.text();
+        const doc = new DOMParser().parseFromString(html, "text/html");
+        const body = doc.getElementById("log-body");
+        if (!body) {
+          // 会话过期时 `/ops/log-tail` 是 303 跳 /login，fetch 自动跟随拿到登录页
+          // （`res.ok` 为真）—— 老代码会把日志清空并报"刷新成功"（2026-10-17 前端审计）。
+          if (toggle) toggle.checked = false;
+          setLive(false);
+          throw new Error("登录已过期（请重新登录）");
+        }
+        renderBody(body.textContent);
+        if (statusEl) statusEl.textContent = fmtTime();
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `刷新失败：${err.message}`;
+      } finally {
+        inflight = false;
+      }
+    };
+
+    const refreshIfVisible = () => {
+      // 手机上开着自动刷新后切走/锁屏时，没必要每 5 秒拉一次 512KB 日志尾部。
+      if (document.visibilityState === "visible") refresh();
+    };
+
     if (toggle) toggle.addEventListener("change", () => setLive(toggle.checked));
     if (refreshBtn) refreshBtn.addEventListener("click", refresh);
     if (linesEl) linesEl.addEventListener("change", refresh);
@@ -200,7 +214,11 @@
     levelBtns.forEach((btn) => {
       btn.addEventListener("click", () => {
         activeLevel = btn.dataset.logsLevel || "all";
-        levelBtns.forEach((other) => other.classList.toggle("active", other === btn));
+        levelBtns.forEach((other) => {
+          const active = other === btn;
+          other.classList.toggle("active", active);
+          other.setAttribute("aria-pressed", active ? "true" : "false");
+        });
         applyFilter();
       });
     });

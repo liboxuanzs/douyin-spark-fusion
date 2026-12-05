@@ -263,6 +263,7 @@ class LoginDialog(tk.Toplevel):
         if self._grabbed or self._closing:
             return
         self._grabbed = True
+        self._stop_poll()
         self.btn_grab.config(state="disabled")
         self._set_status("正在读取登录信息…")
         # 自动流程不刷新页面：用户可能正在扫码 / 等验证码，刷新会打断他

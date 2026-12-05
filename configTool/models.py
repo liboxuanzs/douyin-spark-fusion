@@ -560,7 +560,14 @@ class Config:
             meta = {}
             for raw in raw_targets:
                 if isinstance(raw, dict):
-                    name = str(raw.get("name") or raw.get("display") or "").strip()
+                    name = str(
+                        raw.get("name")
+                        or raw.get("display")
+                        or raw.get("title")
+                        or raw.get("conv_id")
+                        or raw.get("uid")
+                        or ""
+                    ).strip()
                     if not name:
                         continue
                     names.append(name)

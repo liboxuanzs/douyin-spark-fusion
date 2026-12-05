@@ -147,11 +147,13 @@ class ConfigApp:
         folder_notes = self._attach_profile_folders()
 
         self._save_job = None
+        self._ui_refresh_job = None
         # 关窗流程的重入闸门：_on_close 里要跑一小段事件循环等子窗口收尾，
         # 期间用户再点一次关闭会重入，那会把"是否仍然退出"问两遍。
         self._closing = False
-        # 当前开着的登录窗口（同一时刻只允许一个：两个窗口会抢同一个 profile 目录）
+        # 当前开着的浏览器子窗口（同一时刻只允许一个：两个窗口会抢同一个 profile 目录）
         self._login_dialog = None
+        self._conv_dialog = None
         self._loading = True
         self._syncing = False
         self._current_index = 0
@@ -369,7 +371,7 @@ class ConfigApp:
             self.var_tunnel_pwd,
             self.var_gost_path,
         ):
-            var.trace_add("write", self._on_field_changed)
+            var.trace_add("write", self._on_tunnel_changed)
 
     def _build_base_tab(self, master) -> None:
         scroller = ScrollFrame(master)
@@ -825,7 +827,15 @@ class ConfigApp:
         if self._syncing or self._loading:
             return
         self.collect_from_ui()
-        self._on_data_changed()
+        self._schedule_ui_refresh()
+        self.schedule_save()
+
+    def _on_tunnel_changed(self, *_args) -> None:
+        """抓取代理只写本机 local.json，不影响 .env 预览、账户列表与校验。"""
+        if self._syncing or self._loading:
+            return
+        self.collect_from_ui()
+        self.schedule_save()
 
     def _on_template_modified(self, _event=None) -> None:
         if not self.template_text.edit_modified():
@@ -834,7 +844,8 @@ class ConfigApp:
         if self._syncing or self._loading:
             return
         self.config.message_template = self.template_text.get("1.0", "end-1c")
-        self._on_data_changed()
+        self._schedule_ui_refresh()
+        self.schedule_save()
 
     def _on_targets_changed(self) -> None:
         """选择器里勾选变化 → 写回 account.targets。
@@ -850,7 +861,28 @@ class ConfigApp:
         account.targets = self.picker.get_selected()
         self._on_data_changed()
 
+    def _schedule_ui_refresh(self) -> None:
+        if self._ui_refresh_job is not None:
+            try:
+                self.root.after_cancel(self._ui_refresh_job)
+            except Exception:
+                pass
+        self._ui_refresh_job = self.root.after(150, self._flush_ui_refresh)
+
+    def _flush_ui_refresh(self) -> None:
+        self._ui_refresh_job = None
+        if self._closing:
+            return
+        self._refresh_preview()
+        self._refresh_validation()
+
     def _on_data_changed(self) -> None:
+        if self._ui_refresh_job is not None:
+            try:
+                self.root.after_cancel(self._ui_refresh_job)
+            except Exception:
+                pass
+            self._ui_refresh_job = None
         self._refresh_preview()
         self._refresh_account_tree(select=self._current_index)
         self._refresh_validation()
@@ -877,6 +909,12 @@ class ConfigApp:
             except Exception:
                 pass
             self._save_job = None
+        if self._ui_refresh_job is not None:
+            try:
+                self.root.after_cancel(self._ui_refresh_job)
+            except Exception:
+                pass
+            self._ui_refresh_job = None
 
         if self._loading:
             # 界面还在载入，这时候写下去只会把空值覆盖到用户配置上
@@ -1123,6 +1161,28 @@ class ConfigApp:
         )
         self._open_login_dialog(account, mode="refresh")
 
+    def _focus_existing_browser_dialog(
+        self,
+        notice: str,
+        *,
+        attrs: tuple = ("_login_dialog", "_conv_dialog"),
+    ) -> bool:
+        """若已有登录或拉会话窗口开着，将其提到前台并返回 True。"""
+        for attr in attrs:
+            existing = getattr(self, attr, None)
+            if existing is None:
+                continue
+            try:
+                if existing.winfo_exists():
+                    existing.lift()
+                    existing.focus_force()
+                    self._set_message(notice)
+                    return True
+            except Exception:
+                pass
+            setattr(self, attr, None)
+        return False
+
     def _open_login_dialog(self, account: Account, mode: str = "add") -> None:
         taken = [item.unique_id for item in self.config.accounts if item.unique_id.strip()]
         # 同一时刻只允许一个登录窗口：两个窗口会去抢同一个 profile 目录，而一个
@@ -1140,6 +1200,11 @@ class ConfigApp:
             except Exception:
                 pass
             self._login_dialog = None
+        if self._focus_existing_browser_dialog(
+            "拉取会话列表窗口正在打开 —— 请先在那个窗口里完成或取消",
+            attrs=("_conv_dialog",),
+        ):
+            return
         self.collect_from_ui()  # 用界面上最新的隧道配置，别用上次保存的
         try:
             # 不需要模态：浏览器窗口本来就是独立的，用户也可以同时回主界面看别的账号
@@ -1253,6 +1318,9 @@ class ConfigApp:
             self._set_message("请先在列表里选中一个账号")
             return
 
+        if self._focus_existing_browser_dialog("已有浏览器操作窗口正在打开 —— 请先在那个窗口里完成或取消"):
+            return
+
         folder = str(account.profile_folder or "").strip()
         if not folder:
             messagebox.showinfo(
@@ -1280,13 +1348,14 @@ class ConfigApp:
         )
         self.collect_from_ui()  # 用界面上最新的隧道配置，别用上次保存的
         try:
-            ConversationDialog(
+            self._conv_dialog = ConversationDialog(
                 self.root,
                 account,
                 on_fetched=self._on_conversations_fetched,
                 proxy=self.proxy_settings,
             )
         except Exception as exc:
+            self._conv_dialog = None
             messagebox.showerror("打不开拉取窗口", f"{type(exc).__name__}: {exc}")
 
     def _on_conversations_fetched(self, account: Account, names: list) -> None:
@@ -1354,13 +1423,24 @@ class ConfigApp:
                 else:
                     self._set_message(f"配置目录没删掉：{detail}")
 
+        removed_pos = self.config.accounts.index(account)
         self.config.accounts.remove(account)
-        if unique_id:
-            env_store.unset_keys([key], self.env_path)
         index = max(0, min(self._current_index, len(self.config.accounts) - 1))
         self._refresh_account_tree(select=index)
         self._refresh_validation()
-        self.save_now()
+        if not self.save_now(force=True):
+            self.config.accounts.insert(removed_pos, account)
+            self._refresh_account_tree(select=removed_pos)
+            self._refresh_validation()
+            return
+        if unique_id:
+            try:
+                env_store.unset_keys([key], self.env_path)
+            except Exception as exc:
+                self._refresh_preview()
+                messagebox.showerror("清理旧 Cookie 失败", f"{type(exc).__name__}: {exc}")
+                return
+        self._refresh_preview()
         if not self.config.accounts:
             self._set_message(f"已移除「{label}」—— 现在一个账号都没有了")
 
@@ -1372,7 +1452,11 @@ class ConfigApp:
             "将从 .env 中删除这些不再被任何账户引用的变量：\n\n" + "\n".join(self.orphans),
         ):
             return
-        removed = env_store.unset_keys(self.orphans, self.env_path)
+        try:
+            removed = env_store.unset_keys(self.orphans, self.env_path)
+        except Exception as exc:
+            messagebox.showerror("清理失败", f"{type(exc).__name__}: {exc}")
+            return
         self.orphans = []
         self.btn_clean_orphans.config(state="disabled")
         self._refresh_preview()
@@ -1515,6 +1599,12 @@ class ConfigApp:
         # 关掉还开着的子对话框（登录窗口 / 会话列表）：它们各自持有浏览器 worker，
         # 直接销毁主窗口会让 worker 卡在最长 180 秒的 page.goto 里 —— 浏览器变成
         # 孤儿进程，profile 目录还留着 SingletonLock，下次登录直接打不开。
+        if self._ui_refresh_job is not None:
+            try:
+                self.root.after_cancel(self._ui_refresh_job)
+            except Exception:
+                pass
+            self._ui_refresh_job = None
         self._shutdown_child_windows()
         self.root.destroy()
 

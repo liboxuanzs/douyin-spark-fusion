@@ -89,6 +89,7 @@ class ConversationDialog(tk.Toplevel):
         self._notified = False
         self._auto_close_job = None
         self._watchdog_job = None
+        self._restart_job = None
         self._started = time.monotonic()
         # 默认无头（避免用户误操作）；勾上才把浏览器窗口显示出来，供排错
         self.show_var = tk.BooleanVar(value=not headless)
@@ -173,6 +174,8 @@ class ConversationDialog(tk.Toplevel):
     def _start(self) -> None:
         if self._closing:
             return
+        # 每次启动换一只新队列，旧 worker 若延迟吐出收尾日志或报错，不会串进这次会话
+        self.events = queue.Queue()
         headless = not self.show_var.get()
         self.worker = BrowserLoginWorker(
             self.profile_dir,
@@ -198,12 +201,30 @@ class ConversationDialog(tk.Toplevel):
         """排错用：用当前勾选的状态重开一次（可切换显示窗口）。"""
         if self._closing:
             return
+        if self._restart_job is not None:
+            try:
+                self.after_cancel(self._restart_job)
+            except Exception:
+                pass
+            self._restart_job = None
         self.btn_retry.config(state="disabled")
         self.attempts += 1
         self._log(f"重新打开浏览器（第 {self.attempts} 次重试）")
-        if self.worker is not None:
-            self.worker.send("shutdown")
-        self.after(600, self._start)
+        prev_worker = self.worker
+        if prev_worker is not None:
+            prev_worker.send("shutdown")
+        self._restart_job = self.after(150, lambda: self._wait_and_restart(prev_worker, 0))
+
+    def _wait_and_restart(self, prev_worker, ticks: int) -> None:
+        self._restart_job = None
+        if self._closing:
+            return
+        if prev_worker is not None and prev_worker.is_alive() and ticks < 50:
+            self._restart_job = self.after(
+                100, lambda: self._wait_and_restart(prev_worker, ticks + 1)
+            )
+            return
+        self._start()
 
     def _arm_watchdog(self) -> None:
         if self._watchdog_job is not None:
@@ -229,12 +250,16 @@ class ConversationDialog(tk.Toplevel):
     # ------------------------------------------------------------------ 事件泵
     def _pump(self) -> None:
         if self.worker is not None:
-            try:
-                while True:
-                    kind, payload = self.events.get_nowait()
+            events = self.events
+            while events is self.events and not self._closing:
+                try:
+                    kind, payload = events.get_nowait()
+                except queue.Empty:
+                    break
+                try:
                     self._handle(kind, payload)
-            except Exception:
-                pass
+                except Exception as exc:
+                    self._log(f"处理浏览器事件失败（{type(exc).__name__}）：{exc}")
         if not self._closing:
             self.after(PUMP_INTERVAL_MS, self._pump)
 
@@ -345,6 +370,18 @@ class ConversationDialog(tk.Toplevel):
         if self._closing:
             return
         self._closing = True
+        if self._restart_job is not None:
+            try:
+                self.after_cancel(self._restart_job)
+            except Exception:
+                pass
+            self._restart_job = None
+        if self._auto_close_job is not None:
+            try:
+                self.after_cancel(self._auto_close_job)
+            except Exception:
+                pass
+            self._auto_close_job = None
         self._stop_watchdog()
         self.btn_retry.config(state="disabled")
         if self.worker is not None:

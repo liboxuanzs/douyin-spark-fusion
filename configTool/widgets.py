@@ -29,6 +29,16 @@ def _unique_names(values) -> list:
     return out
 
 
+def _clean_names(values) -> list:
+    """去空并保持原始顺序与重复次数（重名目标依赖重复条目保留各自的 target_meta）。"""
+    out: list = []
+    for value in values or []:
+        name = str(value or "").strip()
+        if name:
+            out.append(name)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 滚轮保护：ttk 的 Spinbox / Combobox 在 Windows 上自带「滚轮改值」
 # ---------------------------------------------------------------------------
@@ -194,11 +204,12 @@ class ConversationPicker(ttk.Frame):
         让用户自己决定留还是删。
         """
         fetched = _unique_names(fetched)
-        selected = _unique_names(selected)
+        selected = _clean_names(selected)
+        unique_selected = _unique_names(selected)
         self._fetched = fetched
         self._fetched_set = set(fetched)
         self._pool = fetched + [
-            name for name in selected if name not in self._fetched_set
+            name for name in unique_selected if name not in self._fetched_set
         ]
         self._selected = selected
 
@@ -212,7 +223,7 @@ class ConversationPicker(ttk.Frame):
 
     def set_selected(self, selected) -> None:
         """外部同步已选（模型被别处改过时）。与当前一致就不动，省一次重画。"""
-        selected = _unique_names(selected)
+        selected = _clean_names(selected)
         if selected == self._selected:
             return
         self._selected = selected
@@ -327,7 +338,7 @@ class ConversationPicker(ttk.Frame):
 
     def _toggle(self, name: str) -> None:
         if name in self._selected:
-            self._selected.remove(name)
+            self._selected = [item for item in self._selected if item != name]
         else:
             self._selected.append(name)
         self._refresh_row(name)

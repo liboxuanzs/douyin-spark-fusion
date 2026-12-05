@@ -621,7 +621,7 @@
           </div>
           <div class="friend-picker-tools">
             {% if picker.rows %}
-            <input class="friend-search-input" type="search" placeholder="搜好友 / 抖音号" data-friend-search>
+            <input class="friend-search-input" type="search" placeholder="搜好友 / 抖音号" aria-label="搜索好友" data-friend-search>
             <span class="muted compact"><strong data-friend-count>{{ picker.selected }}</strong> 个已勾选</span>
             {% endif %}
             <form method="post" action="/ops/friends/scan">
@@ -698,6 +698,7 @@
         <div
           class="login-grid"
           data-login-root
+          data-login-session-id="{{ view.login.session.id }}"
           data-login-state="{{ view.login.session.state }}"
           data-login-persisted="{{ '1' if view.login.session.persist else '0' }}"
           data-qr-seq="{{ view.login.session.qr_seq }}"
