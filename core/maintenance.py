@@ -164,15 +164,17 @@ def profile_root() -> Path:
     但手工 `python /opt/.../main.py prune` 时 CWD 可能是别处 —— 按 CWD 解析会
     盘出一个空目录，报"没有账号"，让人以为资料没了。
     """
-    env = os.getenv("LOGIN_PROFILE_DIR")
-    if env:
-        return Path(env)
+    raw = (os.getenv("LOGIN_PROFILE_DIR") or "").strip()
+    rel = raw or os.path.join("logs", "login-profile")
     try:
         from utils.config import resolve_path  # 函数内 import：避免 import 期耦合
 
-        return Path(resolve_path(os.path.join("logs", "login-profile")))
+        return Path(resolve_path(rel))
     except Exception:  # noqa: BLE001 —— 纯 stdlib 兜底，路径问题不能变成异常
-        return Path(__file__).resolve().parents[1] / "logs" / "login-profile"
+        candidate = Path(rel)
+        if candidate.is_absolute():
+            return candidate
+        return Path(__file__).resolve().parents[1] / candidate
 
 
 def known_ids() -> Tuple[List[str], str]:
@@ -244,12 +246,20 @@ def profile_in_use(path) -> bool:
     pid = _lock_pid(path)
     if pid is None:
         return True          # 读不出 pid（Windows 的普通文件锁等）：保守当成在用
+    if pid <= 0:
+        return False
+    try:
+        from core.run_ledger import _pid_alive  # 函数内 import：避免循环依赖
+
+        return bool(_pid_alive(pid))
+    except Exception:        # noqa: BLE001
+        pass
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
-        return False         # 进程没了 → 锁是陈旧的
+        return False
     except PermissionError:
-        return True          # 别的用户的进程：保守当成在用
+        return True
     except OSError:
         return True
     return True
@@ -317,6 +327,65 @@ def _file_size(path: Path) -> int:
         return 0
 
 
+def _profile_sizes(profile: Path) -> Tuple[int, int]:
+    """单次遍历资料目录，同时统计 `(总字节数, 可再生缓存字节数)`。"""
+    total = 0
+    cached = 0
+    stack: List[Tuple[Path, bool]] = [(profile, False)]
+    while stack:
+        current, in_cache = stack.pop()
+        try:
+            entries = list(os.scandir(str(current)))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    continue
+                name = entry.name
+                if entry.is_file(follow_symlinks=False):
+                    try:
+                        size = int(entry.stat(follow_symlinks=False).st_size)
+                    except OSError:
+                        size = 0
+                    total += size
+                    if in_cache or any(name.startswith(prefix) for prefix in CACHE_FILE_PREFIXES):
+                        cached += size
+                elif entry.is_dir(follow_symlinks=False):
+                    stack.append((Path(entry.path), in_cache or (name in CACHE_DIR_NAMES)))
+            except OSError:
+                continue
+    return total, cached
+
+
+def _rmtree_and_size(target: Path) -> int:
+    """递归删除目录并顺手累计释放字节数，避免先 dir_size 再 rmtree 双重遍历。"""
+    freed = 0
+    try:
+        entries = list(os.scandir(str(target)))
+    except OSError:
+        shutil.rmtree(str(target), ignore_errors=False)
+        return 0
+    for entry in entries:
+        try:
+            if entry.is_symlink() or entry.is_file(follow_symlinks=False):
+                try:
+                    freed += int(entry.stat(follow_symlinks=False).st_size)
+                except OSError:
+                    pass
+                os.unlink(entry.path)
+            elif entry.is_dir(follow_symlinks=False):
+                freed += _rmtree_and_size(Path(entry.path))
+        except OSError:
+            # 交由末尾 shutil.rmtree 抛出统一错误
+            pass
+    try:
+        os.rmdir(str(target))
+    except OSError:
+        shutil.rmtree(str(target), ignore_errors=False)
+    return freed
+
+
 # ---- 盘点 ------------------------------------------------------------------
 
 
@@ -347,8 +416,7 @@ def profile_report(
         except OSError as exc:
             children, error = [], error or f"读不到资料目录：{exc}"
         for child in children:
-            size = dir_size(child)
-            cached = cache_size(child)
+            size, cached = _profile_sizes(child)
             idle = _idle_days(child, now_ts=now_ts)
             is_orphan = child.name not in known
             profiles.append(
@@ -409,8 +477,18 @@ def prune_caches(
     freed = 0
     if base.is_dir():
         names = set(id_list) | {SCRATCH_PROFILE_NAME}
-        for child in sorted(base.iterdir(), key=lambda p: p.name):
-            if not child.is_dir() or child.is_symlink() or child.name not in names:
+        try:
+            children = sorted(base.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            return {"ok": False, "error": f"读不到资料目录：{exc}", "applied": bool(apply),
+                    "removed": [], "freed_bytes": 0, "human_freed": human_size(0),
+                    "skipped_in_use": [], "root": str(base)}
+        for child in children:
+            try:
+                is_bad = (not child.is_dir()) or child.is_symlink() or (child.name not in names)
+            except OSError:
+                continue
+            if is_bad:
                 continue
             if _in_use(child):
                 skipped.append(child.name)
@@ -418,15 +496,17 @@ def prune_caches(
             for kind, target in list(_iter_cache_targets(child)):
                 if not _within(base, target):
                     continue
-                size = dir_size(target) if kind == "dir" else _file_size(target)
                 if apply:
                     try:
                         if kind == "dir":
-                            shutil.rmtree(str(target), ignore_errors=False)
+                            size = _rmtree_and_size(target)
                         else:
+                            size = _file_size(target)
                             os.remove(str(target))
                     except OSError:
                         continue
+                else:
+                    size = dir_size(target) if kind == "dir" else _file_size(target)
                 removed.append({"profile": child.name, "path": str(target),
                                 "bytes": size, "human_bytes": human_size(size)})
                 freed += size
@@ -595,9 +675,14 @@ def repo_root() -> Path:
 
 def state_path() -> Path:
     """自动清理的状态文件（只记"上次什么时候清过、清了多少"）。"""
-    env = os.getenv("MAINTENANCE_STATE_FILE")
+    env = (os.getenv("MAINTENANCE_STATE_FILE") or "").strip()
     if env:
-        return Path(env)
+        try:
+            from utils.config import resolve_path
+
+            return Path(resolve_path(env))
+        except Exception:  # noqa: BLE001
+            return Path(env)
     return repo_root() / "logs" / STATE_FILE_NAME
 
 

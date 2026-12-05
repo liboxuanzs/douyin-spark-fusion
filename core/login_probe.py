@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional
 
 from utils.config import get_config, get_userData
 from utils.logger import setup_logger
-from core import browser_state, cookie_utils
+from core import browser_state, cookie_utils, proxy as proxy_mod
 from core.browser import close_context, get_browser
 from core.douyin_im import CHAT_URL, attach, check_login
 
@@ -59,12 +59,14 @@ def _out(started: float, state: str, detail: str = "", *, blocked: bool = False,
     return out
 
 
-def _tune(context) -> None:
-    """与发送时同一套超时（`core/tasks.do_user_task` 里那两行）。失败不影响判定。"""
+def _tune(context, timeout: Optional[float] = None) -> None:
+    """与发送时同一套超时，但受探测上限约束（避免卡死 /ops/account/requeue HTTP 请求）。"""
     try:
         timeout_ms = int(get_config().get("browserActionTimeout") or 20000)
     except Exception:  # noqa: BLE001 —— 配置读不出来就用默认值，探测不能因此不跑
         timeout_ms = 20000
+    if timeout is not None and timeout > 0:
+        timeout_ms = min(timeout_ms, max(5000, int(float(timeout) * 1000)))
     for setter in ("set_default_navigation_timeout", "set_default_timeout"):
         try:
             getattr(context, setter)(timeout_ms)
@@ -147,28 +149,46 @@ def probe(unique_id, *, users: Optional[List[dict]] = None, browser=None,
                     "既没有 .env 里的 cookie，也没有浏览器状态快照")
 
     context = None
+    mon = None
     own_browser = browser is None
     engine = browser
+    probe_budget = PROBE_TIMEOUT_SECONDS if timeout is None else timeout
+    proxy_val = user.get("proxy") or None
     try:
         if engine is None:
             # proxy 口径与发送时一致（issue #18）：None=回落全局，空串=强制直连
             engine = get_browser(user.get("fingerprint") or None,
-                                 proxy=user.get("proxy") or None)
+                                 proxy=proxy_val)
         from core.tasks import _new_context        # 函数内 import：避免与 tasks 形成导入环
-        context, _used = _new_context(engine, snapshot)
-        _tune(context)
+        context, used = _new_context(engine, snapshot)
+        _tune(context, timeout=probe_budget)
+        if cookies and not (
+            used and snapshot is not None and browser_state.same_session(snapshot, cookies)
+        ):
+            add_cookies = getattr(context, "add_cookies", None)
+            if callable(add_cookies):
+                add_cookies(cookies)
         page = context.new_page()
         mon = attach(page)                          # ★ 必须先挂钩子再导航
         try:
             page.goto(CHAT_URL, wait_until="domcontentloaded")
         except Exception as exc:  # noqa: BLE001 —— 与发送路径同款：导航失败也继续判定
-            logger.warning(f"[LOGIN-PROBE] ⚠️ 导航异常（继续尝试判定）：{exc}")
-        return _judge(page, mon, started,
-                      PROBE_TIMEOUT_SECONDS if timeout is None else timeout)
+            logger.warning(
+                f"[LOGIN-PROBE] ⚠️ 导航异常（继续尝试判定）：{proxy_mod.scrub_text(str(exc), proxy_val)}"
+            )
+        return _judge(page, mon, started, probe_budget)
     except Exception as exc:  # noqa: BLE001
+        safe_err = proxy_mod.scrub_text(str(exc), proxy_val)
         return _out(started, "UNKNOWN",
-                    f"探测没跑起来（{type(exc).__name__}: {exc}）", blocked=True)
+                    f"探测没跑起来（{type(exc).__name__}: {safe_err}）", blocked=True)
     finally:
+        if mon is not None:
+            detach = getattr(mon, "detach", None)
+            if callable(detach):
+                try:
+                    detach()
+                except Exception:  # noqa: BLE001
+                    pass
         if context is not None:
             close_context(context)
         if own_browser and engine is not None:

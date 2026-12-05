@@ -113,7 +113,7 @@ SHOT_INTERVAL_SECONDS = 2.0
 #: 两次"旁路确认登录态"之间的最小间隔（秒）。
 LOGIN_PROBE_INTERVAL = 10.0
 #: 一次旁路确认最多等多久（秒）。它只开一个临时标签页，问不出结论就当"还没登录"。
-LOGIN_PROBE_SECONDS = 10.0
+LOGIN_PROBE_SECONDS = 4.0
 
 # 浏览器里已经存着登录态时，直接用它（不再要求扫码）
 STATE_STARTING = "starting"
@@ -540,7 +540,7 @@ def _ensure_profile_dir(path) -> str:
     return path
 
 
-def _launch_context(profile_dir, *, args, proxy):
+def _launch_context(profile_dir, *, args, proxy, headless=True):
     """启动**持久化**上下文（实现在 `core.browser.launch_persistent_context`）。
 
     用持久化上下文而不是临时 profile：同一台服务器上反复扫码时，浏览器带着
@@ -548,7 +548,7 @@ def _launch_context(profile_dir, *, args, proxy):
     """
     import core.browser as browser_mod
     return browser_mod.launch_persistent_context(
-        profile_dir, args=args, proxy=proxy, headless=True)
+        profile_dir, args=args, proxy=proxy, headless=bool(headless))
 
 
 class QrLoginSession(threading.Thread):
@@ -760,8 +760,11 @@ class QrLoginSession(threading.Thread):
             self._set(STATE_STARTING, "正在启动隐身浏览器…")
             # 用 user-data-dir 之前先把权限收紧（里面全是登录态），见 `_ensure_profile_dir`
             _ensure_profile_dir(self.profile_dir)
-            ctx = _launch_context(self.profile_dir, args=args, proxy=proxy)
-            self.browser = "cloakbrowser" if not self._cancel.is_set() else ""
+            ctx = _launch_context(self.profile_dir, args=args, proxy=proxy, headless=self.headless)
+            if self._cancel.is_set():
+                self._cancel_now("已取消")
+                return
+            self.browser = "cloakbrowser"
             try:
                 ctx.set_default_navigation_timeout(GOTO_TIMEOUT_MS)
             except Exception:                                    # noqa: BLE001
@@ -870,6 +873,13 @@ class QrLoginSession(threading.Thread):
                     self._scanned_at = time.time()
                     last_qr_at = time.time()
                     logger.info("[QR] 手机上已确认扫码，等页面进入下一步")
+                # 风控账号扫完码之后，抖音可能甩出一道「身份验证」（要短信验证码）。
+                # ★ 这一条必须排在停摆看门狗与旁路确认**前面**：身份验证页上没有二维码，
+                #   立刻交棒比白开一个 /chat 旁路标签页更及时。
+                if (self._scanned or time.time() - last_qr_at > CODE_DETECT_SECONDS) \
+                        and self._detect_code_page(page):
+                    need_code = True
+                    break
                 # 登录态只信服务端。以前这里一看 cookie 名字里有 sessionid 就跳出扫码
                 # 循环交给 `_verify` —— 而 `_verify` 会把页面导航到聊天页，等于当着用户
                 # 的面把二维码整页刷掉。2026-10-10 的现场：码刚画出来 3 毫秒，页面就被
@@ -879,19 +889,13 @@ class QrLoginSession(threading.Thread):
                 # 一次服务端 —— 扫码页一个字节都不动，问不出结论就接着等。
                 if self._cookie_moved(ctx) or self._scanned:
                     if time.time() - self._last_login_probe >= LOGIN_PROBE_INTERVAL:
-                        self._last_login_probe = time.time()
-                        if self._probe_logged_in(ctx):
-                            logger.info("[QR] 旁路确认：服务端认了这份登录态，去收尾")
-                            break
+                        try:
+                            if self._probe_logged_in(ctx):
+                                logger.info("[QR] 旁路确认：服务端认了这份登录态，去收尾")
+                                break
+                        finally:
+                            self._last_login_probe = time.time()
                         logger.info("[QR] 浏览器里有登录 cookie，但服务端还没认 —— 继续等扫码")
-                # 风控账号扫完码之后，抖音可能甩出一道「身份验证」（要短信验证码）。
-                # ★ 这一条必须排在停摆看门狗**前面**：身份验证页上没有二维码，看门狗
-                #   会把它当成「码消失了」，25 秒后去点「登录」、180 秒后整页重载 ——
-                #   用户正在填的那一屏验证码就被撕掉了。认出它、立刻交棒，页面不动。
-                if (self._scanned or time.time() - last_qr_at > CODE_DETECT_SECONDS) \
-                        and self._detect_code_page(page):
-                    need_code = True
-                    break
                 # ---- 停摆看门狗 --------------------------------------------------
                 # 判据统一交给 _stall_verdict：码没换 ≠ 页面死了。三档：
                 #   wait   —— 有确认类话术 / 已扫过 / 还在正常范围内
@@ -978,6 +982,9 @@ class QrLoginSession(threading.Thread):
             # ④ 服务端确认 + 抓账号资料与 cookie
             self._set(STATE_VERIFYING, "已扫码，正在向服务端确认登录态…")
             if not self._verify(page, mon):
+                if self._cancel.is_set():
+                    self._cancel_now("已取消")
+                    return
                 logger.warning(f"[QR] 扫码后服务端仍不认这份登录态：{self._verdict}")
                 self._set(STATE_ERROR, "扫码后服务端仍未认这份登录态，请重试",
                           error="verify_failed")
@@ -985,9 +992,11 @@ class QrLoginSession(threading.Thread):
             self._finish(ctx, page, mon)
         except Exception as exc:                                 # noqa: BLE001 —— 线程里不能让异常逃逸
             import traceback
+            from core import proxy as proxy_mod
+            safe_err = proxy_mod.scrub_text(str(exc), self.proxy)
             traceback.print_exc()
-            logger.error(f"[QR] 扫码登录异常退出：{type(exc).__name__}: {exc}")
-            self._set(STATE_ERROR, f"{type(exc).__name__}: {exc}", error=str(exc))
+            logger.error(f"[QR] 扫码登录异常退出：{type(exc).__name__}: {safe_err}")
+            self._set(STATE_ERROR, f"{type(exc).__name__}: {safe_err}", error=safe_err)
         finally:
             # ★ 先立「正在收尾」的牌子再关浏览器：`_finish` 早把状态推到终态了，
             #   而 `snapshot()` 的 active 只看状态 —— 牌子不立，`webui.app.
@@ -1114,13 +1123,17 @@ class QrLoginSession(threading.Thread):
         `_verify()`（那时页面已经可以放弃了）。
         """
         probe_page = None
+        probe_mon = None
         try:
             probe_page = ctx.new_page()
+            if callable(getattr(probe_page, "on", None)):
+                probe_mon = douyin_im.ImMonitor(probe_page)
+            probe_timeout_ms = min(GOTO_TIMEOUT_MS, int(max(3.0, LOGIN_PROBE_SECONDS) * 1000))
             probe_page.goto(douyin_im.CHAT_URL, wait_until="domcontentloaded",
-                            timeout=GOTO_TIMEOUT_MS)
+                            timeout=probe_timeout_ms)
             deadline = time.time() + LOGIN_PROBE_SECONDS
             while time.time() < deadline and not self._cancel.is_set():
-                verdict = douyin_im.check_login(probe_page, None) or {}
+                verdict = douyin_im.check_login(probe_page, probe_mon) or {}
                 if verdict.get("state") == "LOGGED_IN":
                     self._verdict = verdict
                     return True
@@ -1131,6 +1144,11 @@ class QrLoginSession(threading.Thread):
                          f"{type(exc).__name__}: {' '.join(str(exc).split())[:120]}")
             return False
         finally:
+            if probe_mon is not None:
+                try:
+                    probe_mon.detach()
+                except Exception:                                # noqa: BLE001
+                    pass
             if probe_page is not None:
                 try:
                     probe_page.close()
@@ -1432,16 +1450,31 @@ class QrLoginSession(threading.Thread):
         cookie 标记成已验证、值不变 —— 那种情况下只有服务端问得出结论。
         """
         wait = float(timeout or 0) or CODE_VERIFY_SECONDS
-        deadline = time.time() + wait
+        started = time.time()
+        deadline = started + wait
+        last_complaint_at = 0.0
+        self._last_await_complaint = ""
         while time.time() < deadline and not self._cancel.is_set():
             if self._login_started_since_code_page(ctx):
                 logger.info("[QR] 验证码提交后，登录 cookie 换成新的一份了")
                 return True
-            if time.time() - self._last_login_probe >= LOGIN_PROBE_INTERVAL:
-                self._last_login_probe = time.time()
-                if self._probe_logged_in(ctx):
-                    logger.info("[QR] 旁路确认：验证码过了，服务端已经认这份登录态")
-                    return True
+            now_ts = time.time()
+            if now_ts - self._last_login_probe >= LOGIN_PROBE_INTERVAL:
+                try:
+                    if self._probe_logged_in(ctx):
+                        logger.info("[QR] 旁路确认：验证码过了，服务端已经认这份登录态")
+                        return True
+                finally:
+                    self._last_login_probe = time.time()
+            # 填错码后页面 1~2s 内就会挂出“验证码错误”之类提示，没必要傻等满 60 秒；
+            # 先留 1.5s 给页面刷新掉上一轮残留提示，防止误判。
+            if now_ts - started >= 1.5 and now_ts - last_complaint_at >= SHOT_INTERVAL_SECONDS:
+                last_complaint_at = now_ts
+                complaint = self._page_complaint(page)
+                if complaint:
+                    self._last_await_complaint = complaint
+                    logger.info(f"[QR] 验证码页提前报错（{complaint}），结束本轮等待以便重填")
+                    return False
             self._shot(page)
             page.wait_for_timeout(POLL_INTERVAL_MS)
         return False
@@ -1486,6 +1519,7 @@ class QrLoginSession(threading.Thread):
             code = self._wait_for_code(ctx, page, budget)
             if code is None:
                 if self._cancel.is_set():
+                    self._cancel_now("已取消")
                     return False
                 logger.warning(f"[QR] 等了 {int(budget)} 秒没等到验证码，放弃这次登录")
                 self._set(STATE_ERROR,
@@ -1508,7 +1542,10 @@ class QrLoginSession(threading.Thread):
             if self._await_login(ctx, page):
                 logger.info(f"[QR] 二次验证通过（第 {attempt} 次填码）")
                 return True
-            reason = self._page_complaint(page)
+            if self._cancel.is_set():
+                self._cancel_now("已取消")
+                return False
+            reason = getattr(self, "_last_await_complaint", "") or self._page_complaint(page)
             with self._lock:
                 self._code_error = (f"这次没通过：{reason}" if reason
                                     else "这次没通过（验证码可能不对或已过期），请再试一次")
@@ -1659,23 +1696,32 @@ class QrLoginSession(threading.Thread):
         """
         while True:
             time.sleep(2.0)
-            if self._finished_at or self._closing:
-                return
+            with self._lock:
+                if self._finished_at or self._closing:
+                    return
+                state = self._state
+                scanned = self._scanned
+                cancel_at = self._cancel_at
+                started_at = self._started_at
+                human_since = self._human_since
             now = time.time()
-            limit = self._started_at + self.ttl + WATCHDOG_GRACE_SECONDS
+            limit = started_at + self.ttl + WATCHDOG_GRACE_SECONDS
             reason = "超过时限还没结束"
-            if self._state in (STATE_WAITING_CODE, STATE_VERIFYING):
+            if state in (STATE_WAITING_CODE, STATE_VERIFYING) or scanned:
                 # 人工阶段不该被**二维码** TTL 掐断：_code_budget 早就写明"刻意不受
                 # 会话 TTL 约束"，可这里仍按 300+120=420s 硬杀 —— 第 290 秒才扫码
                 # 的人刚进验证码页就被判"会话卡住"，CODE_MAX_ATTEMPTS 的三次机会
                 # 一次都轮不上。给人工阶段一个独立的、仍然有界的预算：
                 # 3 轮 ×（等码 300s + 等放行 60s）。机器阶段照旧按 TTL 收尾。
-                if not self._human_since:
-                    self._human_since = now
-                limit = max(limit, self._human_since + CODE_MAX_ATTEMPTS * (
+                if not human_since:
+                    with self._lock:
+                        if not self._human_since:
+                            self._human_since = now
+                        human_since = self._human_since
+                limit = max(limit, human_since + CODE_MAX_ATTEMPTS * (
                     CODE_WAIT_SECONDS + CODE_VERIFY_SECONDS) + WATCHDOG_GRACE_SECONDS)
-            if self._cancel_at:
-                limit = min(limit, self._cancel_at + CANCEL_GRACE_SECONDS)
+            if cancel_at:
+                limit = min(limit, cancel_at + CANCEL_GRACE_SECONDS)
                 reason = "取消后浏览器没有及时关闭"
             if now >= limit:
                 self._force_kill(reason)
@@ -1699,6 +1745,7 @@ class QrLoginSession(threading.Thread):
                 self._message = f"会话卡住（{reason}），浏览器已被强制关闭，请重新发起"
                 self._error = reason
                 self._updated_at = time.time()
+                self._finished_at = self._updated_at
                 # 守夜线程直接写字段、不走 _set()，所以这里也得清一遍：终态没有产物
                 # 是会话级不变量，不能因为"另一条线程进的终态"就漏掉（2026-10-31）。
                 self._qr_png = b""

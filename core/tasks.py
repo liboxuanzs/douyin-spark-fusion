@@ -13,6 +13,7 @@
 """
 import os
 import random
+import threading
 import time
 import traceback
 
@@ -29,6 +30,7 @@ from core import cookie_sync
 from core import cookie_utils
 from core import limit_guard
 from core import notify
+from core import proxy as proxy_mod
 from core import quiet_window
 from core import run_ledger as ledger
 from core import schedule
@@ -42,6 +44,14 @@ userData = get_userData()
 logger = setup_logger(level=config.get("logLevel", "Info"))
 
 ENTRY_CAP = 500      # 单个账号最多记这么多条发送明细，防止账本被超长名单撑爆
+_TASK_PROGRESS = threading.local()
+
+
+def _record_partial_send(sent_ok: int) -> None:
+    """在逐条发送成功时同步更新当前线程进度，供 SIGTERM 展开时及时落账。"""
+    prog = getattr(_TASK_PROGRESS, "current", None)
+    if isinstance(prog, dict):
+        prog["sent_ok"] = int(sent_ok)
 
 
 def _gate_reason(status):
@@ -372,6 +382,7 @@ def do_user_task(browser, username, cookies, targets, unique_id=None,
             tag = "空跑" if dry_run != DRY_RUN_OFF else ""
             if r["ok"]:
                 sent_ok += 1
+                _record_partial_send(sent_ok)
                 logger.info(
                     f"账号 {username} → {friend['display']} {tag}完成"
                     f"（{r.get('via')} message_id={r.get('message_id') or '-'}）"
@@ -435,6 +446,7 @@ def do_user_task(browser, username, cookies, targets, unique_id=None,
                         if r2["ok"]:
                             sent_ok += 1
                             sent_fail -= 1
+                            _record_partial_send(sent_ok)
                             logger.info(
                                 f"账号 {username} → {friend['display']} "
                                 f"重试 {attempt}/{retries} 成功"
@@ -556,24 +568,33 @@ def do_user_task(browser, username, cookies, targets, unique_id=None,
             # 2026-10-09 示例号、2026-10-10 🌈示例号🌈 走的是 `sent_fail > 0` 那一支
             # （每个目标都点了发送、回执全消失）。
             scan_now = (im.last_scan if im is not None else None) or {}
+            stopped = str(scan_now.get("stopped") or "")
             missing = [str(x) for x in (scan_now.get("missing") or [])]
             failed = [str(x) for x in (scan_now.get("select_failed") or [])]
-            if sent_fail:
-                why = f"本轮 {sent_fail} 个目标一条都没送达（全部没拿到可信回执）"
-                hint = "通常是登录被服务端作废或风控拦截"
-            elif missing or failed:
-                why = (f"本轮 {len(targets)} 个目标一条都没发出去"
-                       f"（没找到 {missing or '无'}；找到但没选中 {failed or '无'}）")
-                hint = "多半是好友改了备注名、被折叠进别的分组，或页面没加载出来"
+            if (sent_fail == 0 and scan_now.get("scanned_all") is False
+                    and stopped in ("timeout", "read-error", "container-lost", "no-container")):
+                out["status"] = "skipped"
+                out["error"] = (
+                    f"scan_incomplete: 扫描中途因 {stopped} 停止，本轮一条都没发出；"
+                    "保留今日名额，等下一次定时触发重试"
+                )
             else:
-                why = f"本轮 {len(targets)} 个目标一条都没发出去"
-                hint = "页面可能没加载出来，或发送被拦下了"
-            out["status"] = "error"
-            out["error"] = (
-                f"nothing_sent: {why} —— {hint}；"
-                "请到面板核对目标名，或重新扫码登录该账号"
-                "（登录成功后当天会自动补发）"
-            )
+                if sent_fail:
+                    why = f"本轮 {sent_fail} 个目标一条都没送达（全部没拿到可信回执）"
+                    hint = "通常是登录被服务端作废或风控拦截"
+                elif missing or failed:
+                    why = (f"本轮 {len(targets)} 个目标一条都没发出去"
+                           f"（没找到 {missing or '无'}；找到但没选中 {failed or '无'}）")
+                    hint = "多半是好友改了备注名、被折叠进别的分组，或页面没加载出来"
+                else:
+                    why = f"本轮 {len(targets)} 个目标一条都没发出去"
+                    hint = "页面可能没加载出来，或发送被拦下了"
+                out["status"] = "error"
+                out["error"] = (
+                    f"nothing_sent: {why} —— {hint}；"
+                    "请到面板核对目标名，或重新扫码登录该账号"
+                    "（登录成功后当天会自动补发）"
+                )
 
         scan = im.last_scan or {}
         out.update({
@@ -608,10 +629,11 @@ def do_user_task(browser, username, cookies, targets, unique_id=None,
                 f"主列表扫不到，目标可能被折叠"
             )
     except Exception as e:
+        safe_err = proxy_mod.scrub_text(str(e), None)
         out["status"] = "error"
-        out["error"] = f"{type(e).__name__}: {e}"
+        out["error"] = f"{type(e).__name__}: {safe_err}"
         logger.error(f"账号 {username} 执行出错：{out['error']}")
-        logger.debug(traceback.format_exc())
+        logger.debug(proxy_mod.scrub_text(traceback.format_exc(), None))
     finally:
         if im is not None:
             try:
@@ -922,9 +944,11 @@ def runTasks(dry_run=None, source="cli", force=False, only=""):
                      record=quiet_window.summary(qw))
 
     if config.get("limitGuardEnabled", True) and guard.read():
-        # 冷却已过期但记录还在：留着记录会让仪表盘一直显示"熔断中"，清掉
-        guard.clear()
-        logger.info("上一次熔断的冷却已结束，清除冷却记录")
+        # 带锁按条件清理：只有文件里的截止时间确实仍已过期才删除，避免无锁竞态抹掉刚写入的新冷却
+        clear_fn = getattr(guard, "clear_if_expired", None)
+        cleared = clear_fn() if callable(clear_fn) else guard.clear()
+        if cleared:
+            logger.info("上一次熔断的冷却已结束，清除冷却记录")
 
     # ---- 时间表闸门（见 core/schedule.py）--------------------------------
     # 候选集默认是所有账号；`only` 只**缩小范围**，要不要看时间表仍由 `force` 决定。
@@ -1089,7 +1113,50 @@ def runTasks(dry_run=None, source="cli", force=False, only=""):
     recording = level == DRY_RUN_OFF      # 空跑轮次什么都不记（见收尾注释）
     flushed = set()     # 已经"跑完就立刻落盘"的账号：收尾合并写别再 mark 一遍
     free_skips = set()  # 没开浏览器的那种跳过（targets 为空），不计入重试上限
+    skip_ledger = False
     try:
+        if start_delay > 0:
+            # 睡过 start_delay 之后必须在持锁后重新核对冷却 / 禁跑窗 / 时间表状态：
+            # 等待期间如果面板/命令行已经跑过同账号或命中风控，直接跳过，避免同天重发。
+            cd_after = guard.in_cooldown() if config.get("limitGuardEnabled", True) else None
+            if cd_after:
+                logger.warning(
+                    f"⛔ 等待启动期间命中限流熔断（至 {cd_after.get('cooldown_until')}）—— 本轮跳过"
+                )
+                rec["skipped"] = {
+                    "reason": "cooldown",
+                    "until": cd_after.get("cooldown_until"),
+                    "record": cd_after,
+                }
+                skip_ledger = (str(source or "") == ledger.SOURCE_TIMER)
+                return rec
+            qw_after = quiet_window.check()
+            if qw_after["active"]:
+                logger.warning(f"⛔ 等待启动期间进入禁跑窗：{qw_after['reason']} —— 本轮跳过")
+                rec["skipped"] = {
+                    "reason": "quiet_window",
+                    "until": qw_after["until"],
+                    "record": quiet_window.summary(qw_after),
+                }
+                skip_ledger = (str(source or "") == ledger.SOURCE_TIMER)
+                return rec
+            if force != "all":
+                refreshed = []
+                for u, p in planned:
+                    uid_chk = p["unique_id"]
+                    mark_now = schedule.entry_for(state, uid_chk, when=started)
+                    status_now = str((mark_now or {}).get("status") or "")
+                    if status_now == schedule.STATUS_OK or status_now == schedule.STATUS_ERROR:
+                        logger.info(
+                            f"跳过账号 {p.get('username') or uid_chk}：等待期间已被其它轮次处理（status={status_now}）"
+                        )
+                        continue
+                    refreshed.append((u, p))
+                planned = refreshed
+                if not planned:
+                    rec["skipped"] = {"reason": "already_handled_during_wait"}
+                    skip_ledger = (str(source or "") == ledger.SOURCE_TIMER)
+                    return rec
         for user, plan in planned:
             if rec.get("rate_limited"):
                 break       # 命中熔断：剩下的账号也不跑了，**也不记账** ——
@@ -1152,10 +1219,13 @@ def runTasks(dry_run=None, source="cli", force=False, only=""):
                 )
             )
             browser = None
+            account_proxy = user.get("proxy") or None
+            progress = {"sent_ok": 0}
+            _TASK_PROGRESS.current = progress
             try:
                 # 每账号出口（issue #18）：账号里配了 proxy 就用它的，没配才回落
                 # 全局 PROXY_ADDRESS（get_browser 的 proxy=None 表示"没指定"）。
-                browser = get_browser(fingerprint, proxy=user.get("proxy") or None)
+                browser = get_browser(fingerprint, proxy=account_proxy)
                 res = do_user_task(
                     browser, username, cookies, targets,
                     unique_id=user.get("unique_id"), dry_run=level,
@@ -1178,9 +1248,13 @@ def runTasks(dry_run=None, source="cli", force=False, only=""):
                 logger.info(f"账号 {username} 任务完成")
             except Exception as e:
                 # 单个账号炸掉不能带走整轮：记下来继续下一个
-                logger.error(f"账号 {username} 任务异常终止：{type(e).__name__}: {e}")
-                logger.debug(traceback.format_exc())
-                marks[uid] = (schedule.STATUS_ERROR, f"{type(e).__name__}: {e}")
+                safe_err = proxy_mod.scrub_text(str(e), account_proxy)
+                logger.error(f"账号 {username} 任务异常终止：{type(e).__name__}: {safe_err}")
+                logger.debug(proxy_mod.scrub_text(traceback.format_exc(), account_proxy))
+                if progress.get("sent_ok", 0) > 0:
+                    marks[uid] = (schedule.STATUS_OK, f"部分发送后异常（已发 {progress['sent_ok']} 条）：{type(e).__name__}: {safe_err}")
+                else:
+                    marks[uid] = (schedule.STATUS_ERROR, f"{type(e).__name__}: {safe_err}")
                 if recording and _persist_mark(
                     state, uid, marks[uid][0], marks[uid][1], plan,
                     stamped=started, run_id=run_id, source=source,
@@ -1188,10 +1262,27 @@ def runTasks(dry_run=None, source="cli", force=False, only=""):
                     flushed.add(uid)
                 rec["accounts"].append({
                     "username": username, "unique_id": user.get("unique_id"),
-                    "status": "error", "error": f"{type(e).__name__}: {e}",
-                    "sent_ok": 0, "sent_fail": 0, "entries": [],
+                    "status": "ok" if progress.get("sent_ok", 0) > 0 else "error",
+                    "error": f"{type(e).__name__}: {safe_err}",
+                    "sent_ok": progress.get("sent_ok", 0), "sent_fail": 0, "entries": [],
                 })
+            except BaseException as be:
+                if progress.get("sent_ok", 0) > 0:
+                    note_partial = f"中断前已发送 {progress['sent_ok']} 条（{type(be).__name__}）"
+                    marks[uid] = (schedule.STATUS_OK, note_partial)
+                    if recording and _persist_mark(
+                        state, uid, schedule.STATUS_OK, note_partial, plan,
+                        stamped=started, run_id=run_id, source=source,
+                    ):
+                        flushed.add(uid)
+                    rec["accounts"].append({
+                        "username": username, "unique_id": user.get("unique_id"),
+                        "status": "ok", "error": note_partial,
+                        "sent_ok": progress.get("sent_ok", 0), "sent_fail": 0, "entries": [],
+                    })
+                raise
             finally:
+                _TASK_PROGRESS.current = None
                 if browser is not None:
                     # close_context 顺手回收这个浏览器的 playwright 句柄：
                     # `get_browser` 的回落路径每轮起一个 driver 子进程，
@@ -1240,7 +1331,8 @@ def runTasks(dry_run=None, source="cli", force=False, only=""):
                 brief["forced"] = bool(force)
                 rec["schedule"] = brief
             rec["finished_at"] = iso(now())
-            ledger.append_run(rec)
+            if not skip_ledger:
+                ledger.append_run(rec)
         finally:
             lock.release()
 

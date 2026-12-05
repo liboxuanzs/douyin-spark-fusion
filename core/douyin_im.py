@@ -1205,6 +1205,10 @@ def scrape_ssr(html):
         if raw.get("not_exist_login_cookie") is None:
             raw["not_exist_login_cookie"] = _take(
                 v, r'"not_exist_login_cookie"\s*:\s*(true|false)')
+        if (raw.get("odin_user_id") and raw.get("is_login") is not None
+                and raw.get("uid") and raw.get("sec_uid") and out["nickname"]
+                and raw.get("not_exist_login_cookie") is not None):
+            break
 
     out["user_id"] = raw.get("odin_user_id") or raw.get("uid")
     out["sec_uid"] = raw.get("sec_uid")
@@ -1252,13 +1256,18 @@ def _is_group(conv_id, type_, participant_count):
 
 def peer_uid_of(conv_id, self_uid):
     """单聊对方 uid：conv_id 形如 `0:1:<uidA>:<uidB>`（数值升序），
-    跟自己的 uid 比一下就知道哪个是对方。群聊返回 None。"""
-    if not conv_id:
+    跟自己的 uid 比一下就知道哪个是对方。群聊或缺少 self_uid 时返回 None。"""
+    if not conv_id or not self_uid:
         return None
     p = str(conv_id).split(":")
     if len(p) != 4 or p[1] != "1":
         return None
-    return p[3] if str(p[2]) == str(self_uid) else p[2]
+    me = str(self_uid)
+    if me == p[2]:
+        return p[3]
+    if me == p[3]:
+        return p[2]
+    return None
 
 
 def _norm(s):
@@ -1433,6 +1442,9 @@ class ImMonitor:
         self.list_has_more = None
         self.peers = {}          # sec_uid|uid → 资料
         self.peer_order = []
+        self._by_sec_uid = {}
+        self._by_uid = {}
+        self._peers_cache_len = 0
         self.sends = []
         self.hits = {}
         self.errors = []
@@ -1560,6 +1572,11 @@ class ImMonitor:
                 self.peer_order.append(key)
                 added += 1
             self.peers[key] = p
+            if p.get("sec_uid"):
+                self._by_sec_uid[p["sec_uid"]] = p
+            if p.get("uid"):
+                self._by_uid[p["uid"]] = p
+        self._peers_cache_len = len(self.peers)
         if added:
             logger.debug(f"[PEER] 新增 {added} 人（累计 {len(self.peer_order)}）")
             for k in self.peer_order[-added:]:
@@ -1570,11 +1587,19 @@ class ImMonitor:
                     + f"  uid={p['uid']}  抖音号={p['unique_id'] or '-'}")
 
     # ---- 对外 ----
+    def _sync_peer_indexes(self):
+        if self._peers_cache_len != len(self.peers):
+            self._by_sec_uid = {p["sec_uid"]: p for p in self.peers.values() if p.get("sec_uid")}
+            self._by_uid = {p["uid"]: p for p in self.peers.values() if p.get("uid")}
+            self._peers_cache_len = len(self.peers)
+
     def by_sec_uid(self):
-        return {p["sec_uid"]: p for p in self.peers.values() if p["sec_uid"]}
+        self._sync_peer_indexes()
+        return self._by_sec_uid
 
     def by_uid(self):
-        return {p["uid"]: p for p in self.peers.values() if p["uid"]}
+        self._sync_peer_indexes()
+        return self._by_uid
 
     def snapshot(self):
         peers = [self.peers[k] for k in self.peer_order]
@@ -2094,6 +2119,9 @@ class DouyinIM:
                 if probe.get("atBottom"):
                     self._snooze(1000, "到底防抖")    # 跨过前端 1000ms 防抖
                     after = self._scroll_probe()
+                    if not after.get("found"):
+                        stopped = "container-lost"
+                        break
                     if after.get("scrollHeight", 0) <= probe.get("scrollHeight", 0):
                         logger.info("[SCAN] 🏁 已到底且高度不再增长，扫描结束")
                         stopped = "reach-bottom"
@@ -2301,19 +2329,22 @@ class DouyinIM:
         return item
 
     def _settle(self):
-        """等资料静默窗：最后一次 /im/user/info 之后 settle_ms 内无新增，视为落定。"""
+        """等资料静默窗：/im/user/info 在静默期内无新增即视为落定，最长等 settle_ms。"""
         if not self.settle_ms:
             return
-        deadline = time.time() + self.settle_ms / 1000.0
+        start = time.time()
+        deadline = start + self.settle_ms / 1000.0
+        quiet_ms = min(float(self.settle_ms), 450.0)
         last_count = len(self.mon.peer_order)
-        quiet_since = time.time()
+        quiet_since = start
         while time.time() < deadline:
             self._snooze(120, "资料静默窗")
+            now_ts = time.time()
             now_count = len(self.mon.peer_order)
             if now_count != last_count:
                 last_count = now_count
-                quiet_since = time.time()
-            if (time.time() - quiet_since) * 1000 >= self.settle_ms:
+                quiet_since = now_ts
+            if (now_ts - quiet_since) * 1000.0 >= quiet_ms:
                 return
 
     def _match(self, item, pending, by_conv=None, by_uid=None):
@@ -3277,12 +3308,17 @@ class DouyinIM:
             # 面板上也没有任何提示（2026-10-09 示例号 的真实事故）。
             lg = self.recheck_login()
             if str((lg or {}).get("state") or "") != "LOGGED_IN":
+                limit_hit = self.check_limit(receipts=rc.get("receipts") or [])
+                if limit_hit:
+                    logger.error(f"[LIMIT] ⛔ 命中风控/限流信号：{limit_hit}")
                 logger.error(f"[SEND] ⛔ 放弃发送：登录已失效"
                              f"（{(lg or {}).get('state')}），本轮剩余目标不再尝试")
                 out = dict(base)
                 out.update({"ok": False, "via": None, "reason": "login_lost",
                             "login_lost": True,
                             "login_state": (lg or {}).get("state"),
+                            "rate_limited": bool(limit_hit),
+                            "limit": limit_hit,
                             "message_id": None, "code": None, "status": None,
                             "level": "none", "text_len": len(text)})
                 return out
@@ -3375,7 +3411,15 @@ class DouyinIM:
         刻意全部走 `page.evaluate`（而不是 locator），因为 dry-run 的判定必须在
         「页面不可交互」的退化情况下也能给出**可解释**的结果，而不是抛异常。
         """
-        out = {"exists": None, "empty": None, "text": None, "len": None}
+        out = {
+            "exists": None,
+            "empty": None,
+            "text": None,
+            "len": None,
+            "fallback": None,
+            "blocks": None,
+            "brs": None,
+        }
         try:
             out["exists"] = bool(self.page.evaluate(JS_EDITOR_EXISTS))
         except Exception:
@@ -3385,6 +3429,9 @@ class DouyinIM:
             if isinstance(v, dict):
                 out["text"] = v.get("text")
                 out["len"] = v.get("len")
+                out["fallback"] = v.get("fallback")
+                out["blocks"] = v.get("blocks")
+                out["brs"] = v.get("brs")
         except Exception:
             pass
         try:
@@ -3485,6 +3532,7 @@ class DouyinIM:
         http = dom = None
         kicked = None             # 服务端把会话踢下线（`{"decision": "KICK"}`）
         last_http = None          # 最后一条响应（可能是失败的，用来解释原因）
+        fail_seen_at = 0.0
         dom_conv_off = False
         last_conv = None          # 最后**读到过**的"当前会话 id"（气泡没涨也要留着）
         want = (hit or {}).get("conv_id")
@@ -3501,6 +3549,11 @@ class DouyinIM:
                 # 会话被踢：等到超时也不会有回执，只会白等 20 秒，再让调用方
                 # 把它当成"发送失败"重试一次 —— 也正是在这里把名额烧光的。
                 break
+            if http is None and last_http is not None and not last_http.get("ok"):
+                if not fail_seen_at:
+                    fail_seen_at = time.time()
+            else:
+                fail_seen_at = 0.0
             if dom is None:
                 st = self._msg_state()
                 st_conv = st.get("convId")
@@ -3521,6 +3574,9 @@ class DouyinIM:
             if http and dom:
                 break
             if http and time.time() - t0 > 1.0:
+                break
+            if fail_seen_at and time.time() - fail_seen_at >= 0.6:
+                # 服务端明确返回非 ok HTTP 回执且短时间内无新成功回执：无需硬等满 20s
                 break
             if dom and time.time() - t0 > 2.0:
                 break

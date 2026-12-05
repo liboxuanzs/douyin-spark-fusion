@@ -57,7 +57,7 @@ def _row_day(row: Dict[str, Any]) -> Optional[date]:
 
 
 def _configured_labels(labels: Optional[Sequence[str]]) -> Optional[Set[str]]:
-    """当前配置里这个账号的好友名单（去空白）。没配名单 / 名单为空时返回 None。
+    """当前配置里这个账号的好友名单（去空白）。没配名单时返回 None。
 
     None 与空集合是两件事：None = "不知道它有哪些好友"（保留账本里的一切），
     空集合 = "它现在一个好友都没有"（账本里的旧好友一个都不算）。
@@ -66,7 +66,7 @@ def _configured_labels(labels: Optional[Sequence[str]]) -> Optional[Set[str]]:
         return None
     cleaned = {str(label or "").strip() for label in labels}
     cleaned.discard("")
-    return cleaned or None
+    return cleaned
 
 
 def _run_lengths(days: Sequence[date]) -> List[int]:
@@ -140,6 +140,7 @@ def compute(
             continue
         if earliest is None or day < earliest:
             earliest = day
+        stamp = parse_iso(row.get("finished_at")) or parse_iso(row.get("started_at"))
         for account in row.get("accounts") or ():
             if not isinstance(account, dict):
                 continue
@@ -160,10 +161,16 @@ def compute(
                 key = str(entry.get("conv_id") or entry.get("target") or "")
                 if not key:
                     continue
-                item = bucket.setdefault(key, {"label": "", "days": set()})
+                item = bucket.setdefault(key, {"label": "", "label_ts": None, "days": set()})
                 label = str(entry.get("target") or "").strip()
-                if label:
+                entry_stamp = parse_iso(entry.get("at")) or stamp
+                if label and (
+                    not item["label"]
+                    or (entry_stamp is not None and (item["label_ts"] is None or entry_stamp >= item["label_ts"]))
+                ):
                     item["label"] = label
+                    if entry_stamp is not None:
+                        item["label_ts"] = entry_stamp
                 item["days"].add(entry_day)
                 if earliest is None or entry_day < earliest:
                     earliest = entry_day

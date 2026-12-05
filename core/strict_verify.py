@@ -157,18 +157,22 @@ def signal_conv_id(want, cur_conv) -> Optional[bool]:
 def signal_peer_uid(expect: Expectation, cur_conv, self_uid) -> Optional[bool]:
     """由选中会话反推对方的 uid，与期望比对。
 
-    conv_id 缺失时退回 `peer_uid` 字段（同一条 fiber 上取到的）。
+    conv_id 缺失时退回 `peerUid` 字段（同一条 fiber 上取到的）；
+    缺少 `self_uid` 时仍可使用 `peerUid` 与单聊参与者集合核验反证。
     """
-    if not expect.peer_uid or not self_uid:
+    if not expect.peer_uid or not cur_conv:
         return None
     got = None
-    if cur_conv:
-        got = peer_uid_of(cur_conv.get("convId") or "", self_uid)
-        if not got:
-            got = cur_conv.get("peerUid") or None
+    cur_cid = cur_conv.get("convId") or ""
+    if self_uid:
+        got = peer_uid_of(cur_cid, self_uid)
     if not got:
-        return None
-    return str(got) == str(expect.peer_uid)
+        got = cur_conv.get("peerUid") or None
+    if got:
+        return str(got) == str(expect.peer_uid)
+    if cur_cid and _conv_holds_peer(cur_cid, expect.peer_uid) is False:
+        return False
+    return None
 
 
 def signal_title(expect: Expectation, cur_conv) -> Optional[bool]:
@@ -275,9 +279,8 @@ def verify_selection(expect: Expectation, *, cur_conv, net_hit=False,
 
     signals = {
         "conv_id": signal_conv_id(expect.conv_id, cur_conv),
-        # 对方 uid 反推：优先用 conv_id 算，读不到时退回页面直接给的 peerUid
-        # （两者同源）。没有 self_uid 就别装作能算。
-        "peer_uid": signal_peer_uid(expect, cur_conv, self_uid) if self_uid else None,
+        # 对方 uid 反推：优先用 conv_id + self_uid 算，没有 self_uid 时仍可读 peerUid / 单聊参与者
+        "peer_uid": signal_peer_uid(expect, cur_conv, self_uid),
         "title": signal_title(expect, cur_conv),
         "network": signal_network(expect.conv_id, net_hit),
     }
@@ -406,28 +409,21 @@ def verify_receipt(expect: Expectation, *, before, after,
         # —— HTTP 回执里**没有**收件人字段（decode_send_resp 只解 code/status/message_id）。
         return Verdict(False, LEVEL_CONFLICT, "receipt_wrong_conv",
                        "会话不是目标：" + "；".join(reasons), evidence)
+    if recipient_ok is False:
+        # ★ 无论是 HTTP 回执还是 WS/DOM 气泡兜底，发送后当前会话**不是目标**都是
+        #   **发错人**（反算出的 id 不一致，或单聊参与者里根本没有目标 uid），判 conflict。
+        detail = (f"发送后当前会话 {a_conv!r} 不是目标的会话 {want_conv!r}"
+                  if want_conv else
+                  f"发送后当前会话 {a_conv!r} 的参与者里没有目标 "
+                  f"{expect.peer_uid!r}")
+        suffix = "（回执本身不带收件人）" if http_ok is True else "（WS/DOM 通道也不能发错会话）"
+        return Verdict(False, LEVEL_CONFLICT, "receipt_wrong_conv",
+                       f"会话不是目标：{detail}{suffix}", evidence)
     if dom_ok is False and http_ok is False:
         return Verdict(False, LEVEL_CONFLICT, "receipt_failed", "；".join(reasons), evidence)
     if http_ok is True:
         # 回执 ok ≠ 强证据：它不带收件人，所以必须再拿 DOM 的"当前会话"去点名
-        # 收件人。点得出（recipient_ok is True）才配叫强；点不出或点错了降级。
-        # 注意这里**不动** ok —— 回答的是"证据够不够硬"，不是"发没发出去"。
-        if recipient_ok is False:
-            # ★ 发送后页面上的会话**不是目标**：这是"知道得够多才发现对不上"
-            #   （反算出的 id 不一致，或单聊参与者里根本没有目标 uid）—— 也就是
-            #   **发错人**，比"没发出去"严重得多。回执里的 code/status 证明不了
-            #   收件人是谁（`decode_send_resp` 只解 code/status/message_id），所以它
-            #   与上面 `dom_conv_off` 同级：判 conflict，即使服务端回了 ok 也不算成功。
-            #   以前这里返回 `ok=True / medium` → `core/tasks.py` 记 `sent_ok += 1`
-            #   → `core/schedule.select()` 认定"今天发过了"，用户看不出任何异常
-            #   （GitHub issue #13）。调用方会重试，重试前按 conv_id 重新选中
-            #   （`core/tasks.py` 的 `friend["reselect"]`）—— 正好修正选错的会话。
-            detail = (f"发送后当前会话 {a_conv!r} 不是目标的会话 {want_conv!r}"
-                      if want_conv else
-                      f"发送后当前会话 {a_conv!r} 的参与者里没有目标 "
-                      f"{expect.peer_uid!r}")
-            return Verdict(False, LEVEL_CONFLICT, "receipt_wrong_conv",
-                           f"会话不是目标：{detail}（回执本身不带收件人）", evidence)
+        # 收件人。点得出（recipient_ok is True）才配叫强；点不出降级。
         if recipient_ok is True:
             # ★ 判 strong 的**正向**条件只有这一条：回执 ok **且** 能点名收件人
             #   （发送后当前会话就是目标会话）。

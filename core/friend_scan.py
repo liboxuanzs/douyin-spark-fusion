@@ -43,6 +43,8 @@ STATE_LABELS = {
 # （与 configTool 的好友选择器同口径，那边实测 300~400 步足够扫完一个正常账号）
 READY_TIMEOUT_SECONDS = 45.0
 DEFAULT_TIMEOUT_SECONDS = 300.0
+WATCHDOG_GRACE_SECONDS = 30.0
+CANCEL_GRACE_SECONDS = 20.0
 SETTLE_MS = 800
 MAX_STEPS = 400
 MAX_ITEMS = 2000        # 单账号最多带回这么多条，防止异常页面把内存和页面撑爆
@@ -99,6 +101,10 @@ class FriendScanSession(threading.Thread):
         self._t0 = time.time()
         self._updated = self._t0
         self._finished = 0.0
+        self._closing = False
+        self._cancel_at = 0.0
+        self._watchdog_started = False
+        self._forced = ""
 
     # ------------------------------------------------------------ 面板读这些
 
@@ -149,6 +155,8 @@ class FriendScanSession(threading.Thread):
             if self._state in TERMINAL_STATES:
                 return False
             self._cancel.set()
+            if not self._cancel_at:
+                self._cancel_at = time.time()
             self._message = "正在取消…"
             self._updated = time.time()
         return True
@@ -191,10 +199,56 @@ class FriendScanSession(threading.Thread):
             return "等会话列表就绪超时了，稍后重试（抖音偶尔会很慢）"
         return f"登录态检查没通过：{status or '未知状态'}"
 
+    def _start_watchdog(self):
+        if self._watchdog_started:
+            return
+        self._watchdog_started = True
+        threading.Thread(target=self._watch, name="friend-scan-watchdog",
+                         daemon=True).start()
+
+    def _watch(self):
+        while True:
+            time.sleep(2.0)
+            with self._lock:
+                if self._finished or self._closing:
+                    return
+                started = self._t0
+                cancel_at = self._cancel_at
+            now_ts = time.time()
+            limit = started + max(30.0, float(self.timeout)) + WATCHDOG_GRACE_SECONDS
+            reason = "超过时限还没结束"
+            if cancel_at:
+                limit = min(limit, cancel_at + CANCEL_GRACE_SECONDS)
+                reason = "取消后浏览器没有及时关闭"
+            if now_ts >= limit:
+                self._force_kill(reason)
+                return
+
+    def _force_kill(self, reason):
+        self._forced = reason
+        self._cancel.set()
+        killed = 0
+        try:
+            import core.browser as browser_mod
+            killed = browser_mod.kill_profile_processes(self.profile_dir)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[SCAN] 强制收尾时结束进程失败：{type(exc).__name__}: {exc}")
+        logger.warning(f"[SCAN] 读取会话卡住（{reason}），已强制结束 {killed} 个浏览器进程："
+                       f"profile={self.profile_dir}")
+        with self._lock:
+            if self._state in ACTIVE_STATES:
+                self._state = STATE_ERROR
+                self._message = f"读取卡住（{reason}），浏览器已被强制关闭，请重试"
+                self._error = reason
+                self._updated = time.time()
+                self._finished = self._updated
+
     def run(self):
         context = None
         page = None
+        im = None
         cancelled = False
+        proxy = ""
         # 终态**推迟到浏览器关掉之后**才置（见 finally 里的注释）。这里先攒着。
         final = None
         # ★ `browser_mod` 必须在 try **外面**绑定：finally 里要用它关浏览器，而
@@ -203,6 +257,7 @@ class FriendScanSession(threading.Thread):
         #   会话停在 active、账号一直"忙"到 1200 秒的 reaper 才放行。
         #   `core/qr_login.py::_close` 踩过同一个坑（2026-10-10 那次事故）。
         import core.browser as browser_mod
+        self._start_watchdog()
         try:
             import core.douyin_im as douyin_im
 
@@ -211,7 +266,12 @@ class FriendScanSession(threading.Thread):
             context = browser_mod.launch_persistent_context(
                 self.profile_dir, fingerprint=self.fingerprint or None,
                 proxy=proxy, headless=self.headless)
+            if self.cancelled():
+                raise _Cancelled()
             context.set_default_navigation_timeout(180_000)
+            setter = getattr(context, "set_default_timeout", None)
+            if callable(setter):
+                setter(180_000)
             pages = getattr(context, "pages", None) or []
             page = pages[0] if pages else context.new_page()
             if self.cancelled():
@@ -232,6 +292,7 @@ class FriendScanSession(threading.Thread):
             self._set(STATE_SCANNING, "正在滚动读取会话列表…")
             items = []
             seen = set()
+            truncated = False
             for raw in im.iter_conversations():
                 if self.cancelled():
                     raise _Cancelled()
@@ -244,17 +305,27 @@ class FriendScanSession(threading.Thread):
                 seen.add(key)
                 items.append(item)
                 if len(items) % 10 == 0:
+                    with self._lock:
+                        self._items = list(items)
                     self._set(STATE_SCANNING, f"已读到 {len(items)} 个会话…")
                 if len(items) >= MAX_ITEMS:
-                    self._scan = dict(im.last_scan or {})
-                    self._scan["truncated"] = True
+                    truncated = True
                     break
 
             scan = dict(im.last_scan or {})
+            if not scan and truncated:
+                stat = getattr(im, "_walk_stat", None) or {}
+                scan = {
+                    "visited": len(stat.get("seen") or items),
+                    "steps": stat.get("steps"),
+                    "scanned_all": False,
+                    "stopped": "max-items",
+                    "note": "已达到单次最大条数上限",
+                }
             with self._lock:
                 self._items = items
             summary = dict(scan)
-            summary["truncated"] = bool(scan.get("truncated")) or len(items) >= MAX_ITEMS
+            summary["truncated"] = bool(scan.get("truncated")) or truncated or len(items) >= MAX_ITEMS
             final = (STATE_DONE,
                      f"读到 {len(items)} 个会话"
                      + ("" if summary.get("scanned_all") else "（没扫到底，可能还有更多）"),
@@ -262,9 +333,20 @@ class FriendScanSession(threading.Thread):
         except _Cancelled:
             cancelled = True
         except Exception as exc:                              # noqa: BLE001 —— 线程里必须兜住
-            final = (STATE_ERROR, f"读取失败：{type(exc).__name__}: {exc}",
-                     {"error": f"{type(exc).__name__}: {exc}"})
+            from core import proxy as proxy_mod
+            safe_err = proxy_mod.scrub_text(str(exc), proxy)
+            final = (STATE_ERROR, f"读取失败：{type(exc).__name__}: {safe_err}",
+                     {"error": f"{type(exc).__name__}: {safe_err}"})
         finally:
+            with self._lock:
+                self._closing = True
+            if im is not None:
+                detach = getattr(im, "detach", None)
+                if callable(detach):
+                    try:
+                        detach()
+                    except Exception:                         # noqa: BLE001
+                        pass
             if context is not None:
                 # 关浏览器的同时把 playwright 句柄还回去；close_context 自己吞异常
                 # 并记日志，返回是否关干净（这里不关心：终态下面才置）。
