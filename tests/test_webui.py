@@ -6014,6 +6014,37 @@ class SecurityAndOptimizationWebUITests(WebUITestCase):
         for hook in ("data-logs-level", 'id="logs-bottom-btn"', 'id="logs-copy-btn"'):
             self.assertIn(hook, logs_page.text, hook)
 
+    def test_api_ops_overview_skips_logtail_and_config_form(self) -> None:
+        self._enable_auth()
+        client = self.make_client()
+        self.login(client)
+        with mock.patch.object(webui_app.logtail, "read_tail", side_effect=AssertionError("should skip logtail")), \
+             mock.patch.object(webui_app.settings, "form_state", side_effect=AssertionError("should skip form_state")):
+            resp = client.get("/api/ops/overview")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertIn("summary", data)
+        self.assertIn("accounts", data)
+
+    def test_ops_config_save_uses_single_atomic_batch_and_keeps_comments(self) -> None:
+        self._enable_auth()
+        env_path = self.tmp / ".env"
+        env_path.write_text("# custom comment\nEXTRA_VAR=stay\n", encoding="utf-8")
+        client = self.make_client()
+        self.login(client)
+        resp = client.post(
+            "/ops/config/save",
+            data={"cfg_LOG_LEVEL": "Debug"},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        content = env_path.read_text(encoding="utf-8")
+        self.assertIn("# custom comment", content)
+        self.assertIn("EXTRA_VAR=stay", content)
+        self.assertIn("LOG_LEVEL=Debug", content)
+        leftovers = [p.name for p in env_path.parent.glob(".*tmp*")]
+        self.assertEqual(leftovers, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -185,6 +185,20 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(summary["broken_labels"], ["🌟"])
         self.assertIn("连续", summary["text"])
 
+    def test_empty_target_list_filters_removed_friends(self):
+        rows = [_run(_days_ago(0), conv="a", label="旧好友")]
+        summary = streak.compute(rows, today=TODAY, targets_by_account={"111": []})["accounts"]["111"]
+        self.assertEqual(summary["targets"], [])
+        self.assertEqual(summary["broken"], 0)
+
+    def test_newest_first_rows_preserve_latest_display_label(self):
+        rows = [
+            _run(_days_ago(0), conv="conv-a", label="新备注"),
+            _run(_days_ago(1), conv="conv-a", label="旧昵称"),
+        ]
+        summary = streak.compute(rows, today=TODAY)["accounts"]["111"]
+        self.assertEqual(summary["targets"][0]["label"], "新备注")
+
 
 if __name__ == "__main__":
     unittest.main()

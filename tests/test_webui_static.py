@@ -342,8 +342,6 @@ class LoginShotHideTests(unittest.TestCase):
         self.assertIn("codeWrap.hidden = !session.need_code;", self.src)
 
 
-if __name__ == "__main__":
-    unittest.main()
 class NextTriggerHintLastBranchTests(unittest.TestCase):
     """issue #2 的最后一处首屏/轮询分歧：末支两边必须同源（都用 timerText）。
 
@@ -367,3 +365,30 @@ class NextTriggerHintLastBranchTests(unittest.TestCase):
         start = tpl.index('data-overview-value="nextTriggerHint"')
         body = tpl[start : tpl.index("</div>", start)]
         self.assertIn("view.schedule.timerText", body)
+
+
+class FrontendOptimizationStaticTests(unittest.TestCase):
+    def test_aurora_css_covers_paused_and_pending_states(self) -> None:
+        css = _read("webui/static/app-aurora.css")
+        for token in (
+            '.account-card[data-account-state="paused"]',
+            '.account-card[data-account-state="pending"]',
+            ".account-console.state-paused",
+            ".account-console.state-pending",
+        ):
+            self.assertIn(token, css)
+
+    def test_login_session_reset_and_banner_delegation_hooks(self) -> None:
+        tpl = _read("webui/templates/dashboard.html")
+        js = _read("webui/static/app.js")
+        logs_tpl = _read("webui/templates/logs.html")
+        self.assertIn("data-login-session-id", tpl)
+        self.assertIn("currentSessionId", js)
+        self.assertIn('lastQrSeq = ""', js)
+        self.assertIn('if (!close || !close.closest("[data-status-banner-list]")) return;', js)
+        self.assertIn("if (nextText === rawText", logs_tpl)
+        self.assertIn("setLive(false);", logs_tpl)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -168,6 +168,16 @@ class CooldownTests(unittest.TestCase):
         lg.LimitGuard(path=deep).trip({"keyword": "操作频繁"})
         self.assertTrue(os.path.exists(deep))
 
+    def test_clear_if_expired_only_removes_expired(self):
+        g = lg.LimitGuard(path=self.path, cooldown_seconds=60)
+        t0 = now().replace(microsecond=0)
+        g.trip({"keyword": "操作频繁"}, at=t0)
+        self.assertFalse(g.clear_if_expired(at=t0 + timedelta(seconds=30)))
+        self.assertTrue(os.path.exists(self.path))
+        self.assertTrue(g.clear_if_expired(at=t0 + timedelta(seconds=61)))
+        self.assertFalse(os.path.exists(self.path))
+        self.assertFalse(g.clear_if_expired(at=t0 + timedelta(seconds=62)))
+
 
 class SleepBoundsTests(unittest.TestCase):
     def test_normal(self):

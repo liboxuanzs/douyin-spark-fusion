@@ -269,8 +269,16 @@ class UnsetKeysTests(TempEnvCase):
         self.assertEqual(removed, 2)
         self.assertEqual(env_store.read_keys(self.env_path), ["B"])
 
-    def test_missing_file_is_zero(self):
+    def test_missing_file_gets_no_count(self):
         self.assertEqual(env_store.unset_keys(["A"], self.env_path), 0)
+
+    def test_unset_keys_creates_backup_and_leaves_no_tmp(self):
+        self.write_env("A=1\nB=2\n")
+        removed = env_store.unset_keys(["A"], self.env_path)
+        self.assertEqual(removed, 1)
+        self.assertGreaterEqual(len(self.backups()), 1)
+        self.assertEqual(self.temp_leftovers(), [])
+        self.assertEqual(env_store.read_keys(self.env_path), ["B"])
 
 
 @unittest.skipIf(os.name != "posix", "软链只在 POSIX 上测")

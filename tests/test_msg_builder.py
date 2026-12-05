@@ -146,6 +146,19 @@ class RequestHitokotoEmptyTests(unittest.TestCase):
              mock.patch.object(hitokoto.requests, "get", lambda *a, **kw: resp):
             self.assertEqual(hitokoto.request_hitokoto(), "")
 
+    def test_非对象或数字字段不会抛异常(self) -> None:
+        resp_list = mock.Mock()
+        resp_list.raise_for_status = lambda: None
+        resp_list.json = lambda: ["unexpected"]
+        resp_num = mock.Mock()
+        resp_num.raise_for_status = lambda: None
+        resp_num.json = lambda: {"hitokoto": "每日一句", "from": 42, "from_who": 7}
+        with mock.patch.object(hitokoto, "get_config", lambda: {"hitokotoTypes": ""}):
+            with mock.patch.object(hitokoto.requests, "get", lambda *a, **kw: resp_list):
+                self.assertEqual(hitokoto.request_hitokoto(), "")
+            with mock.patch.object(hitokoto.requests, "get", lambda *a, **kw: resp_num):
+                self.assertEqual(hitokoto.request_hitokoto(), "每日一句 —— 42 (7)")
+
 
 class OpenAiFallbackTests(unittest.TestCase):
     """build_message_with_openai 带超时且在空内容/异常时回落默认模板。"""

@@ -1043,5 +1043,30 @@ class TunnelUrlTests(unittest.TestCase):
         self.assertIn("127.0.0.1", masked_bad)
 
 
+class DuplicateAndTitleTargetTests(unittest.TestCase):
+    def test_dict_target_without_name_uses_title_or_id_fallback(self):
+        tasks = [{
+            "unique_id": "111",
+            "targets": [
+                {"title": "群聊甲", "conv_id": "0:2:99"},
+                {"uid": "u-42"},
+                {},
+            ],
+        }]
+        cfg = models.Config.from_env_map({
+            "TASKS": models.json.dumps(tasks, ensure_ascii=False),
+        })
+        self.assertEqual(cfg.accounts[0].targets, ["群聊甲", "u-42"])
+
+    def test_clean_names_preserves_homonymous_duplicates(self):
+        from configTool import widgets
+
+        self.assertEqual(
+            widgets._clean_names(["小明", " 小明 ", "", None, "小红"]),
+            ["小明", "小明", "小红"],
+        )
+        self.assertEqual(widgets._unique_names(["小明", "小明", "小红"]), ["小明", "小红"])
+
+
 if __name__ == "__main__":
     unittest.main()
