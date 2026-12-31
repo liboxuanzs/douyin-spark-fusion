@@ -155,6 +155,12 @@ def load_config(path=None) -> tuple:
 
     mapping = {key: value for key, value in raw.items() if value is not None}
     config = Config.from_env_map(mapping)
+    # 记下"载入时的磁盘快照"：save_config 靠它识别"载入之后别的写者（面板/派发器）
+    # 改过 TASKS / COOKIES_*"，避免拿内存旧快照整键回写把对方刚写进去的账号盖掉。
+    try:
+        config._baseline_env = dict(mapping)
+    except Exception:  # pragma: no cover
+        pass
 
     if not config.accounts:
         notes.append("TASKS 里没有账号 —— 点「＋ 添加账号」会自动打开浏览器登录")
@@ -209,7 +215,9 @@ def _file_lock(write_path: Path):
         key = str(write_path)
     with _PATH_LOCKS_GUARD:
         tlock = _PATH_LOCKS.setdefault(key, threading.RLock())
-    lock_file = write_path.parent / f".{write_path.name}.lock"
+    # 与面板（webui/envfile.py ENV_LOCK_SUFFIX）同名：<env>.lock。以前写成
+    # f".{name}.lock" 得到 "..env.lock"，两个写者各锁各的，等于没锁。
+    lock_file = write_path.parent / f"{write_path.name}.lock"
     with tlock:
         if fcntl is None:
             yield
@@ -415,6 +423,24 @@ def save_config(config: Config, path=None) -> tuple:
             except Exception:  # pragma: no cover - 读失败就当"全变了"，写盘仍走原子替换
                 current = {}
         changed = {key: value for key, value in managed.items() if current.get(key) != value}
+
+        # ★ 账号数据（TASKS / COOKIES_*）是面板与本工具共享的：载入后磁盘被别的
+        #   写者改过、且改成的值不是我们要写的值 → 这是冲突，不是"用户的新值"。
+        #   保留磁盘版本并记一条提示，宁可让用户刷新后重做一次，也不静默丢账号。
+        baseline = getattr(config, "_baseline_env", None)
+        if isinstance(baseline, dict) and baseline:
+            conflicts = []
+            for key in list(changed):
+                if key == "TASKS" or key.startswith("COOKIES_"):
+                    disk_val = current.get(key)
+                    if disk_val != baseline.get(key) and disk_val != changed[key]:
+                        conflicts.append(key)
+                        changed.pop(key, None)
+            if conflicts:
+                notes.append(
+                    "以下键在载入后已被其他写者（面板/派发器）修改，本次保留磁盘版本未覆盖："
+                    + ", ".join(sorted(conflicts))
+                )
 
         if not changed:
             # 没有变化就别写：重写一遍会刷新 mtime、滚动备份，还可能被别的进程读到半个文件。

@@ -571,8 +571,13 @@ def save_marks(state, unique_ids, path=None, *, prune_stale=True):
                 continue
             incoming = mine[key]
             current = accounts.get(key)
-            if current is not None and _is_relogin_tombstone(current) and _is_real_success(incoming):
-                # ★ 真正的成功比"撤账墓碑"更可信，时间戳不比了。
+            if (current is not None and _is_relogin_tombstone(current)
+                    and _is_real_success(incoming)
+                    and str(incoming.get("date") or "") == str(current.get("date") or "")):
+                # ★ 同一天里，真正的成功比"撤账墓碑"更可信，时间戳不比了。
+                #   但**日期必须相同**：拿昨天（或更早）的 ok 快照盖掉今天的墓碑，
+                #   会把墓碑写成一条过期日期的 ok —— entry_for 只认今天 → 当天重新
+                #   due → 重复发送。
                 accounts[key] = incoming
                 continue
             if current is not None and _is_real_success(current) and _is_relogin_tombstone(incoming):

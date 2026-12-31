@@ -1249,16 +1249,18 @@ def refresh_env(*, force: bool = False) -> bool:
     except Exception:
         return False
     with _REFRESH_ENV_LOCK:
-        if not force:
-            key = _env_refresh_key()
-            if key is not None and key == _ENV_REFRESH_KEY:
-                return True
+        # ★ 先采样、后重读：如果在 reload_env() 与采样之间文件被写入，旧代码会把
+        #   “新文件的 (mtime,size)” 记成“已经加载过的版本”，于是这次 reload 读到的
+        #   旧内容被永久缓存，直到文件再变一次才纠正。先采样则下一次调用必然重读。
+        key = _env_refresh_key()
+        if not force and key is not None and key == _ENV_REFRESH_KEY:
+            return True
         try:
             ok = bool(reload_env())
         except Exception:
             return False
         if ok:
-            _ENV_REFRESH_KEY = _env_refresh_key()
+            _ENV_REFRESH_KEY = key
         return ok
 
 

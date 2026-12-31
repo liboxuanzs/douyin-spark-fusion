@@ -933,14 +933,19 @@ class ConfigApp:
         # 抓取代理单独落本地设置文件（.env 是给主程序的，别把工具私有配置混进去）。
         # 它失败**不影响** .env 已经写成功这件事（Cookie 已经安全落盘），所以只提示，
         # 不改返回值 —— 否则登录窗口会以为白抓了，把已经写好的结果报成失败。
+        proxy_error = ""
         try:
             local_settings.save_proxy(self.proxy_settings)
         except Exception as exc:
-            self.save_var.set(f"本地设置保存失败：{type(exc).__name__}: {exc}")
+            proxy_error = f"{type(exc).__name__}: {exc}"
 
         self.orphans = orphans
         self.last_saved = datetime.now().strftime("%H:%M:%S")
-        self.save_var.set(f"已自动保存 {self.last_saved}")
+        # 代理设置写失败的提示不能被“已自动保存”立刻盖掉（以前那一行刚 set 就被覆盖）。
+        if proxy_error:
+            self.save_var.set(f"已自动保存 {self.last_saved}，但本地设置保存失败：{proxy_error}")
+        else:
+            self.save_var.set(f"已自动保存 {self.last_saved}")
         self._refresh_preview()
         self._refresh_validation()
         if orphans:

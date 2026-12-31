@@ -191,10 +191,28 @@ def known_ids() -> Tuple[List[str], str]:
     except Exception as exc:  # noqa: BLE001 —— 读配置怎么炸都不能让清理去猜
         return [], f"读不到账号名单（{type(exc).__name__}: {exc}）"
     ids: List[str] = []
-    for user in users:
-        uid = str((user or {}).get("unique_id") or "").strip()
+
+    def _add(uid) -> None:
+        uid = str(uid or "").strip()
         if uid and uid not in ids:
             ids.append(uid)
+
+    for user in users:
+        _add((user or {}).get("unique_id"))
+    # ★ get_userData() 对「缺 COOKIES_<UID> / cookie 写坏」的账号会静默跳过 ——
+    #   只拿它当名单，这些账号的资料目录就会被当成孤儿删掉（登录态直接丢）。
+    #   所以再直接解析一遍 TASKS，凡是带 unique_id 的条目都算在册。
+    try:
+        tasks = json.loads(os.getenv("TASKS", "[]"))
+    except (TypeError, ValueError) as exc:
+        return [], f"TASKS 不是合法 JSON，账号名单不可信（{exc}）"
+    if isinstance(tasks, dict):
+        tasks = [tasks]
+    if not isinstance(tasks, list):
+        return [], "TASKS 的顶层必须是数组，账号名单不可信"
+    for task in tasks:
+        if isinstance(task, dict):
+            _add(task.get("unique_id"))
     if not ids:
         return [], "账号名单是空的（TASKS 没配 / 解析失败 / 都缺 COOKIES_*）"
     return ids, ""

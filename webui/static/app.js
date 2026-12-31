@@ -1049,6 +1049,10 @@
   window.addEventListener("pagehide", () => {
     if (timer) window.clearTimeout(timer);
   });
+  // bfcache 返回：pagehide 里清掉的定时器要重新接上，否则总览永远停在离开前那一帧。
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) refresh();
+  });
 })();
 
 // ---------------------------------------------------------------- 融合补充
@@ -1118,6 +1122,11 @@
       window.clearInterval(countdownTimer);
       countdownTimer = null;
     }
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (!event.persisted) return;
+    tick();
+    if (!countdownTimer) countdownTimer = window.setInterval(tick, 1000);
   });
 })();
 // B 把图标渲染放在 app.js 最末尾（原件 :1149-1153），而我们只搬了前 378 行，
@@ -1334,6 +1343,9 @@ window.addEventListener("DOMContentLoaded", renderIcons);
       loginTimer = null;
     }
   });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) poll();
+  });
   poll();
 })();
 
@@ -1458,6 +1470,9 @@ window.addEventListener("DOMContentLoaded", renderIcons);
       window.clearTimeout(friendTimer);
       friendTimer = null;
     }
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) poll();
   });
   poll();
 })();

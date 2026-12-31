@@ -55,6 +55,27 @@ MAINTENANCE_SWITCHES = ("--apply", "--caches", "--json")
 #: 而 `--no-notify` 必然中招。
 DOCTOR_SWITCHES = ("--json", "--no-notify")
 
+#: 只属于某个子命令的开关 —— 只有当该子命令已经出现在位置参数里时才吞掉。
+#: 否则 `python main.py --apply` / `python main.py --older-than=7` 会被静默
+#: 当成 `task`（真发一轮）；认不出来的开关必须报错退出。
+_PRUNE_MODES = ("prune", "clean", "cleanup")
+_DOCTOR_MODES = ("doctor", "health")
+
+USAGE = """用法：python main.py [子命令] [开关]
+
+子命令：
+  task [--force|--force-all] [--only 抖音号]
+                        跑一轮发送（默认子命令；--force 不看时间点，--force-all 连今天已发也无视）
+  dry-run [select|full|off]
+                        空跑一轮（不点发送）
+  prune [--apply] [--caches] [--older-than 天数] [--json]
+                        盘点/清理浏览器资料目录（默认只预演）
+  notify-test          推一条测试通知
+  doctor [--json] [--no-notify]
+                        体检
+  -h, --help           显示本帮助
+"""
+
 
 def _load_env():
     """把仓库根的 `.env` 读进环境变量 —— **文件是配置的唯一真相**。
@@ -142,11 +163,15 @@ def _parse_flags(args):
             force = True
         elif item == "--force-all":
             force_all = True
-        elif (item in MAINTENANCE_SWITCHES or item in DOCTOR_SWITCHES
-              or item in ("-h", "--help")
-              or item.startswith("--older-than=")):
+        elif item in ("-h", "--help"):
             pass
-        elif item == "--older-than":
+        elif item in MAINTENANCE_SWITCHES and rest and rest[0].strip().lower() in _PRUNE_MODES:
+            pass
+        elif item in DOCTOR_SWITCHES and rest and rest[0].strip().lower() in _DOCTOR_MODES:
+            pass
+        elif item.startswith("--older-than=") and rest and rest[0].strip().lower() in _PRUNE_MODES:
+            pass
+        elif item == "--older-than" and rest and rest[0].strip().lower() in _PRUNE_MODES:
             if index + 1 >= len(args):
                 error = error or "--older-than 后面要跟天数（例如 --older-than 7）"
             else:
@@ -369,8 +394,13 @@ def _run(dry_run, source=None, force=None, only=None):
     # 不给 source 就从 RUN_SOURCE 读（定时器的 unit 会设成 timer），
     # 都没有就是命令行 —— 面板上"触发来源"那一列靠它区分。
     source = source or run_source()
-    if dry_run is None:
-        # 只有真轮次才顺带维护：空跑（dry-run）是"人正在盯着看"，不该动文件。
+    # ★ 判断"是不是真轮次"必须看**最终生效**的档位：`dry_run is None` 只代表
+    #   命令行没指定，.env 里 DRY_RUN=full/select 时 runTasks 会按空跑执行 ——
+    #   但自动清理（真删缓存与孤儿目录）却已经先跑了，违背"空跑不动文件"。
+    from core.util_time import DRY_RUN_OFF, resolve_dry_run
+    from utils.config import get_config
+
+    if resolve_dry_run(dry_run, get_config().get("dryRun")) == DRY_RUN_OFF:
         _auto_prune_notice()
     rec = runTasks(
         dry_run=dry_run, source=source,
@@ -400,6 +430,10 @@ def _run(dry_run, source=None, force=None, only=None):
 
 
 def main():
+    if any(a in ("-h", "--help") for a in sys.argv[1:]) and MODE not in _DOCTOR_MODES:
+        print(USAGE)
+        sys.exit(0)
+
     if FLAG_ERROR:
         print(FLAG_ERROR + "（例：python main.py task --only 11223344556）", file=sys.stderr)
         sys.exit(2)

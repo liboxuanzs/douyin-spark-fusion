@@ -428,8 +428,20 @@ class RunLock:
                     fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
                 except FileExistsError:
                     info = lock_info(path=self.path)
-                    if attempt == 1 and (info is None or info.get("stale")):
-                        if info is not None or _lock_age(self.path) > CORRUPT_LOCK_GRACE_SECONDS:
+                    if attempt == 1:
+                        if info is None:
+                            # 锁可能在 EEXIST 与 lock_info 之间刚被持有者释放：文件已不在
+                            # → 直接重试，别误判成"仍被占用"而整轮静默跳过。
+                            if not os.path.exists(self.path):
+                                continue
+                            # 文件在但读不出（0 字节 / 半截 JSON）：宽限期后才当残留清掉。
+                            if _lock_age(self.path) > CORRUPT_LOCK_GRACE_SECONDS:
+                                try:
+                                    os.remove(self.path)
+                                except OSError:
+                                    pass
+                                continue
+                        elif info.get("stale"):
                             try:
                                 os.remove(self.path)
                             except OSError:
@@ -439,6 +451,10 @@ class RunLock:
                 with os.fdopen(fd, "wb") as f:
                     f.write(payload)
                     f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except OSError:
+                        pass
                 self.record = rec
                 self.acquired = True
                 return rec
